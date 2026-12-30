@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "launcher_latest_version": "1.1.0",
+  "launcher_download_url": "https://github.com/ezyloadoficial-lang/linggango-launcher/releases/download/launcher-v1.1/Linggango.exe",
+  "delta_manifest_url": "https://raw.githubusercontent.com/ezyloadoficial-lang/linggango-launcher/main/launcher/delta_mods.json",
+  "packs": [
+    {
+      "id": "linggango-6.6.9",
+      "name": "Linggango 6.6.9 (Terraria RPG)",
+      "version": "6.6.9",
+      "mc_version": "1.20.1",
+      "loader": "forge",
+      "loader_version": "47.4.20",
+      "version_id": "1.20.1-forge-47.4.20",
+      "java_major": 17,
+      "description": "Modpack RPG estilo Terraria con ~421 mods en LITE y ~434 mods en COMPLETO (Sprez's Far View, Better Third Person F5, Punchy!, Fresh Animations, Cinematic Interactions, Show the Lyrics y shaders).",
+      "default_edition": "lite",
+      "recommended_ram_lite": 6,
+      "recommended_ram_completo": 7,
+      "server": {
+        "name": "Linggango",
+        "ip": ""
+      },
+      "base_zip_url": "https://github.com/ezyloadoficial-lang/linggango-launcher/releases/download/v6.6.9/linggango-6.6.9-lite-base.zip",
+      "base_zip_size": 2018575269,
+      "base_zip_sha256": "9fc657849b9d3b3da2199f4a8894806c6ff06a698f28097741bb01ad4c119ed3",
+      "completo_addon_url": "https://github.com/ezyloadoficial-lang/linggango-launcher/releases/download/v6.6.9/linggango-6.6.9-completo-addon.zip",
+      "completo_addon_size": 54991084,
+      "completo_addon_sha256": "c35c164e56801c86f8219ab288582d8ba51228a41c64c72a5e592e99377f4a47",
+      "completo_only_mods": [
+        "BetterThirdPerson-Forge-1.20-1.9.0.jar",
+        "Cinematic Interaction-Forge-1.20.1-0.18.30.jar",
+        "SubtleEffects-forge-1.20.1-1.15.1-hotfix.1.jar",
+        "absolute-afk-cinema-1.11.1-1.20.1-forge.jar",
+        "absolute-core-1.1.2-1.20.1-forge.jar",
+        "cameraoverhaul_revamp-1.0.0.jar",
+        "emberlens-mc1.20.1-1.8.13.jar",
+        "entity_model_features-3.3.12-1.20.1-forge.jar",
+        "entity_texture_features-7.2.6-1.20.1-forge.jar",
+        "notenoughanimations-forge-1.12.7-mc1.20.1.jar",
+        "punchy-3.2b-forge-1.20.1.jar",
+        "punchy-moves-1.1-forge-1.20.1.jar",
+        "showthelyrics-2.2.4-1.20.1-forge.jar"
+      ],
+      "completo_only_resourcepacks": [
+        "Enhanced Audio r7.zip",
+        "Fluid & Foolish 1.0.2.zip",
+        "FreshAnimations_v1.11.3_1.20+.zip",
+        "HyperPunchy-v2.8.zip"
+      ],
+      "completo_only_shaderpacks": [
+        "Bliss_v2.1.2_(Chocapic13_Shaders_edit).zip",
+        "ComplementaryReimagined_r5.10.zip",
+        "ComplementaryReimagined_r5.10.zip.txt",
+        "Mellow Shader v3.3.zip.txt",
+        "Mellow-v3.5.zip",
+        "Solas-Shader-V3.9.zip",
+        "Spudlight Shader V2.zip"
+      ],
+      "short_name": "Linggango",
+      "logo_url": "https://media.forgecdn.net/avatars/1898/308/639186447652047298.webp",
+      "screenshots": [
+        "https://media.forgecdn.net/attachments/1641/483/2026-04-14_05-35-34-png.png",
+        "https://media.forgecdn.net/attachments/1316/672/big-castle-png.png",
+        "https://media.forgecdn.net/attachments/2076/960/i2424mage-jpg.jpg"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,1423 @@
+"""
+Linggango Launcher v1.1.0 — Open Source Multi-Modpack Launcher (Premium & No Premium)
+Powered by minecraft-launcher-lib + CustomTkinter + Pillow.
+Supports official Microsoft accounts AND offline/non-premium nicknames,
+isolated instances per modpack, LITE/COMPLETO switching, and live delta mod sync.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import uuid
+import webbrowser
+import zipfile
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+LAUNCHER_VERSION = "1.1.0"
+DEFAULT_PACKS_URL = (
+    "https://raw.githubusercontent.com/ezyloadoficial-lang/linggango-launcher/main/launcher/packs.json"
+)
+ADOPTIUM_JAVA17_URL = (
+    "https://api.adoptium.net/v3/binary/latest/17/ga/windows/x64/jre/hotspot/normal/eclipse"
+)
+# Official public Minecraft Launcher OAuth2 client ID (no client secret required)
+MS_CLIENT_ID = "00000000402b5328"
+MS_REDIRECT_URI = "https://login.live.com/oauth20_desktop.srf"
+USER_AGENT = f"LinggangoLauncher/{LAUNCHER_VERSION}"
+
+APPDATA = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+BASE_DIR = APPDATA / "Linggango"
+CONFIG_PATH = BASE_DIR / "config.json"
+MS_ACCOUNT_PATH = BASE_DIR / "ms_account.json"
+CACHE_DIR = BASE_DIR / "cache"
+CACHE_PACKS_PATH = CACHE_DIR / "packs_cache.json"
+RUNTIME_DIR = BASE_DIR / "runtime"
+MC_DIR = BASE_DIR / "minecraft"
+INSTANCES_DIR = BASE_DIR / "instances"
+
+
+def resource_path(rel: str) -> Path:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return base / rel
+
+
+# ---------------------------------------------------------------------------
+# System helpers
+# ---------------------------------------------------------------------------
+
+def get_total_ram_gb() -> int:
+    try:
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+        stat = MEMORYSTATUSEX()
+        stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat))
+        return max(4, round(stat.ullTotalPhys / (1024 ** 3)))
+    except Exception:
+        return 8
+
+
+def offline_uuid(username: str) -> str:
+    raw = f"OfflinePlayer:{username}".encode("utf-8")
+    digest = bytearray(hashlib.md5(raw).digest())
+    digest[6] = (digest[6] & 0x0F) | 0x30
+    digest[8] = (digest[8] & 0x3F) | 0x80
+    return str(uuid.UUID(bytes=bytes(digest)))
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_tailscale_status() -> tuple[str, str]:
+    exe = shutil.which("tailscale")
+    if not exe:
+        pf = Path(r"C:\Program Files\Tailscale\tailscale.exe")
+        exe = str(pf) if pf.exists() else None
+    if not exe:
+        return "Red directa / Playit", "#94a3b8"
+    try:
+        kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 3}
+        if os.name == "nt":
+            kwargs["creationflags"] = 0x08000000
+        res = subprocess.run([exe, "status", "--json"], **kwargs)
+        if res.returncode == 0 and res.stdout:
+            data = json.loads(res.stdout)
+            if data.get("BackendState") == "Running":
+                return "Tailscale conectado", "#4ade80"
+            return "Tailscale apagado", "#fbbf24"
+    except Exception:
+        pass
+    return "Tailscale instalado", "#94a3b8"
+
+
+def load_config() -> dict[str, Any]:
+    defaults: dict[str, Any] = {
+        "auth_mode": "offline",
+        "username": "Jugador",
+        "selected_pack": "",
+        "edition": "lite",
+        "ram_gb": 6 if get_total_ram_gb() >= 12 else 4,
+        "open_multiplayer": True,
+        "packs_url": DEFAULT_PACKS_URL,
+    }
+    if CONFIG_PATH.exists():
+        try:
+            saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                defaults.update(saved)
+        except Exception:
+            pass
+    # Auto-migrate saved packs_url from old maincraGG repo to public linggango-launcher repo
+    if "ezyloadoficial-lang/maincraGG/" in str(defaults.get("packs_url", "")):
+        defaults["packs_url"] = DEFAULT_PACKS_URL
+    return defaults
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    BASE_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def load_ms_account() -> Optional[dict[str, Any]]:
+    if not MS_ACCOUNT_PATH.exists():
+        return None
+    try:
+        d = json.loads(MS_ACCOUNT_PATH.read_text(encoding="utf-8"))
+        if isinstance(d, dict) and d.get("name") and d.get("refresh_token"):
+            return d
+    except Exception:
+        pass
+    return None
+
+
+def save_ms_account(data: dict[str, Any]) -> None:
+    BASE_DIR.mkdir(parents=True, exist_ok=True)
+    MS_ACCOUNT_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def clear_ms_account() -> None:
+    if MS_ACCOUNT_PATH.exists():
+        try:
+            MS_ACCOUNT_PATH.unlink()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Optional NBT servers.dat writer (used only if packs.json sets a non-empty IP)
+# ---------------------------------------------------------------------------
+
+def _nbt_write_str(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return struct.pack(">H", len(b)) + b
+
+
+def _nbt_read_str(buf: bytes, pos: int) -> tuple[str, int]:
+    ln = struct.unpack_from(">H", buf, pos)[0]
+    pos += 2
+    return buf[pos:pos + ln].decode("utf-8", errors="replace"), pos + ln
+
+
+def _nbt_read_payload(tag: int, buf: bytes, pos: int) -> tuple[Any, int]:
+    if tag == 1: return struct.unpack_from(">b", buf, pos)[0], pos + 1
+    if tag == 2: return struct.unpack_from(">h", buf, pos)[0], pos + 2
+    if tag == 3: return struct.unpack_from(">i", buf, pos)[0], pos + 4
+    if tag == 4: return struct.unpack_from(">q", buf, pos)[0], pos + 8
+    if tag == 5: return struct.unpack_from(">f", buf, pos)[0], pos + 4
+    if tag == 6: return struct.unpack_from(">d", buf, pos)[0], pos + 8
+    if tag == 7:
+        ln = struct.unpack_from(">i", buf, pos)[0]; pos += 4
+        return buf[pos:pos + ln], pos + ln
+    if tag == 8: return _nbt_read_str(buf, pos)
+    if tag == 9:
+        it = buf[pos]; pos += 1
+        ln = struct.unpack_from(">i", buf, pos)[0]; pos += 4
+        arr = []
+        for _ in range(ln):
+            v, pos = _nbt_read_payload(it, buf, pos)
+            arr.append(v)
+        return arr, pos
+    if tag == 10:
+        obj: dict[str, Any] = {}
+        while pos < len(buf):
+            t = buf[pos]; pos += 1
+            if t == 0: break
+            nm, pos = _nbt_read_str(buf, pos)
+            v, pos = _nbt_read_payload(t, buf, pos)
+            obj[nm] = v
+        return obj, pos
+    if tag == 11:
+        ln = struct.unpack_from(">i", buf, pos)[0]; pos += 4
+        return list(struct.unpack_from(f">{ln}i", buf, pos)), pos + 4 * ln
+    if tag == 12:
+        ln = struct.unpack_from(">i", buf, pos)[0]; pos += 4
+        return list(struct.unpack_from(f">{ln}q", buf, pos)), pos + 8 * ln
+    raise ValueError(f"Unsupported NBT tag: {tag}")
+
+
+def read_servers_dat(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    try:
+        buf = path.read_bytes()
+        if not buf or buf[0] != 10:
+            return []
+        _, pos = _nbt_read_str(buf, 1)
+        root, _ = _nbt_read_payload(10, buf, pos)
+        return [s for s in root.get("servers", []) if isinstance(s, dict) and s.get("ip")]
+    except Exception:
+        return []
+
+
+def write_servers_dat(path: Path, servers: list[dict[str, Any]]) -> None:
+    out = bytearray([10])
+    out.extend(_nbt_write_str(""))
+    out.append(9)
+    out.extend(_nbt_write_str("servers"))
+    out.append(10)
+    out.extend(struct.pack(">i", len(servers)))
+    for srv in servers:
+        out.append(8); out.extend(_nbt_write_str("name")); out.extend(_nbt_write_str(str(srv.get("name", "Server"))))
+        out.append(8); out.extend(_nbt_write_str("ip")); out.extend(_nbt_write_str(str(srv.get("ip", ""))))
+        out.append(1); out.extend(_nbt_write_str("hidden")); out.extend(struct.pack(">b", int(srv.get("hidden", 0))))
+        if "acceptTextures" in srv:
+            out.append(1); out.extend(_nbt_write_str("acceptTextures")); out.extend(struct.pack(">b", int(srv["acceptTextures"])))
+        out.append(0)
+    out.append(0)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(out))
+
+
+def sync_optional_server_entry(instance_dir: Path, name: str, ip: str) -> None:
+    ip = (ip or "").strip()
+    if not ip or ip.upper().startswith("PON-AQUI"):
+        return
+    path = instance_dir / "servers.dat"
+    existing = read_servers_dat(path)
+    filtered = [s for s in existing if s.get("name") != name and s.get("ip") != ip]
+    write_servers_dat(path, [{"name": name, "ip": ip, "hidden": 0, "acceptTextures": 1}] + filtered)
+
+
+# ---------------------------------------------------------------------------
+# FancyMenu auto-open Multiplayer Server List (once per session)
+# ---------------------------------------------------------------------------
+
+def set_auto_multiplayer_layout(instance_dir: Path, enabled: bool) -> None:
+    fm_dir = instance_dir / "config" / "fancymenu" / "customization"
+    layout_path = fm_dir / "rintormell_auto_multiplayer.txt"
+    if not enabled:
+        if layout_path.exists():
+            try:
+                layout_path.unlink()
+            except OSError:
+                pass
+        return
+    if not fm_dir.exists():
+        return
+    content = """type = fancymenu_layout
+
+layout-meta {
+  identifier = title_screen
+  render_custom_elements_behind_vanilla = true
+  is_enabled = true
+  randommode = false
+  randomgroup = 1
+  randomonlyfirsttime = false
+  layout_index = 99
+  [loading_requirement_container_meta:rm-auto-mp-req-0001] = [groups:][instances:]
+}
+
+element {
+  element_type = ticker
+  instance_identifier = rm-auto-mp-ticker-0001
+  appearance_delay = no_delay
+  fade_in = false
+  is_hidden = true
+  tick_mode = ONCE_PER_SESSION
+  tick_delay = 100
+  is_async = false
+  ticker_element_executable_block_identifier = rm-auto-mp-block-0001
+  [executable_action_instance:rm-auto-mp-action-0001][action_type:opengui] = join_multiplayer_screen
+  [executable_block:rm-auto-mp-block-0001][type:generic] = [executables:rm-auto-mp-action-0001;]
+  [loading_requirement_container_meta:rm-auto-mp-elem-req-0001] = [groups:][instances:]
+}
+"""
+    layout_path.write_text(content, encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Networking, extraction, Java & Modloader installation
+# ---------------------------------------------------------------------------
+
+def fetch_json(url: str, timeout: int = 12) -> dict[str, Any]:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def download_stream(
+    url: str,
+    dest: Path,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    label: str = "Descargando",
+    expected_sha256: str = "",
+) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as out:
+        total = int(r.headers.get("Content-Length") or 0)
+        done = 0
+        t_last = 0.0
+        while True:
+            chunk = r.read(1024 * 128)
+            if not chunk:
+                break
+            out.write(chunk)
+            done += len(chunk)
+            now = time.time()
+            if progress_cb and (now - t_last > 0.12 or done == total):
+                t_last = now
+                if total > 0:
+                    progress_cb(min(1.0, done / total), f"{label}: {done/(1024*1024):.1f} / {total/(1024*1024):.1f} MB")
+                else:
+                    progress_cb(0.5, f"{label}: {done/(1024*1024):.1f} MB")
+    if expected_sha256:
+        actual = sha256_file(tmp)
+        if actual.lower() != expected_sha256.lower():
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(f"Checksum SHA-256 inválido para {dest.name}")
+    os.replace(tmp, dest)
+
+
+def extract_zip_smart(
+    zip_path: Path,
+    dest_dir: Path,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    label: str = "Extrayendo",
+) -> None:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path, "r") as z:
+        members = z.infolist()
+        top_names = {
+            info.filename.replace("\\", "/").split("/", 1)[0]
+            for info in members
+            if info.filename and not info.filename.startswith("__MACOSX")
+        }
+        strip_prefix = ""
+        if len(top_names) == 1:
+            cand = next(iter(top_names))
+            if cand not in {"mods", "config", "defaultconfigs", "kubejs", "resourcepacks", "shaderpacks", "scripts"}:
+                strip_prefix = cand + "/"
+        total = max(1, len(members))
+        for i, info in enumerate(members, 1):
+            norm = info.filename.replace("\\", "/")
+            if not norm or norm.endswith("/"):
+                continue
+            rel = norm[len(strip_prefix):] if (strip_prefix and norm.startswith(strip_prefix)) else norm
+            if not rel or ".." in rel.split("/"):
+                continue
+            target = dest_dir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with z.open(info, "r") as src, open(target, "wb") as dst:
+                shutil.copyfileobj(src, dst, length=1024 * 128)
+            if progress_cb and (i % 80 == 0 or i == total):
+                progress_cb(i / total, f"{label}: {i}/{total} archivos")
+
+
+def find_java_major(java_major: int = 17) -> Optional[Path]:
+    candidates: list[Path] = []
+    portable = RUNTIME_DIR / f"java{java_major}"
+    if portable.exists():
+        candidates.extend(portable.rglob("javaw.exe"))
+    for root in (
+        Path(r"C:\Program Files\Eclipse Adoptium"),
+        Path(r"C:\Program Files\Java"),
+        Path(r"C:\Program Files\Microsoft"),
+        Path(r"C:\Program Files\Zulu"),
+        Path(r"C:\Program Files\BellSoft"),
+    ):
+        if root.exists():
+            for d in root.iterdir():
+                if d.is_dir() and str(java_major) in d.name:
+                    jw = d / "bin" / "javaw.exe"
+                    if jw.exists():
+                        candidates.append(jw)
+    for jw in candidates:
+        if jw.exists():
+            return jw
+    return None
+
+
+def ensure_java(java_major: int, progress_cb: Optional[Callable[[float, str], None]] = None) -> Path:
+    found = find_java_major(java_major)
+    if found:
+        return found
+    url = (
+        ADOPTIUM_JAVA17_URL
+        if java_major == 17
+        else f"https://api.adoptium.net/v3/binary/latest/{java_major}/ga/windows/x64/jre/hotspot/normal/eclipse"
+    )
+    zip_dest = RUNTIME_DIR / f"temurin-jre-{java_major}.zip"
+    target_dir = RUNTIME_DIR / f"java{java_major}"
+    download_stream(url, zip_dest, progress_cb=progress_cb, label=f"Descargando Java {java_major}")
+    if target_dir.exists():
+        shutil.rmtree(target_dir)
+    extract_zip_smart(zip_dest, target_dir, progress_cb=progress_cb, label=f"Instalando Java {java_major}")
+    zip_dest.unlink(missing_ok=True)
+    found = find_java_major(java_major)
+    if not found:
+        raise RuntimeError(f"No se pudo localizar javaw.exe tras instalar Java {java_major}.")
+    return found
+
+
+def sync_delta_mods(
+    delta_url: str,
+    instance_dir: Path,
+    edition: str,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> tuple[int, int]:
+    mods_dir = instance_dir / "mods"
+    mods_dir.mkdir(parents=True, exist_ok=True)
+    state_path = instance_dir / ".delta_managed.json"
+    managed: list[str] = []
+    if state_path.exists():
+        try:
+            managed = json.loads(state_path.read_text(encoding="utf-8"))
+        except Exception:
+            managed = []
+    try:
+        data = fetch_json(delta_url, timeout=12)
+    except Exception as e:
+        if log_cb:
+            log_cb(f"AVISO: No se pudo consultar delta_mods.json ({e}).")
+        return 0, 0
+    added = removed = 0
+    new_managed: list[str] = []
+    ed = edition.lower()
+    for entry in data.get("mods", []):
+        fname = str(entry.get("filename", "")).strip()
+        if not fname:
+            continue
+        action = str(entry.get("action", "add")).lower()
+        targets = [str(t).lower() for t in entry.get("targets", [])]
+        dest = mods_dir / fname
+        if action == "remove" or ed not in targets:
+            if dest.exists() and (action == "remove" or fname in managed):
+                try:
+                    dest.unlink()
+                    removed += 1
+                    if log_cb:
+                        log_cb(f"  [-] Mod quitado: {fname}")
+                except OSError:
+                    pass
+            continue
+        new_managed.append(fname)
+        exp_sha = str(entry.get("sha256", "")).strip().lower()
+        if dest.exists() and (not exp_sha or sha256_file(dest).lower() == exp_sha):
+            continue
+        url = str(entry.get("url", "")).strip()
+        if not url:
+            continue
+        if log_cb:
+            log_cb(f"  [+] Descargando mod extra: {fname}")
+        download_stream(url, dest, progress_cb=progress_cb, label=f"Mod {fname}", expected_sha256=exp_sha)
+        added += 1
+    state_path.write_text(json.dumps(sorted(set(new_managed)), indent=2), encoding="utf-8")
+    return added, removed
+
+
+def switch_to_lite_cleanup(instance_dir: Path, pack: dict[str, Any], log_cb: Callable[[str], None]) -> None:
+    mods_dir = instance_dir / "mods"
+    rp_dir = instance_dir / "resourcepacks"
+    sh_dir = instance_dir / "shaderpacks"
+    removed = 0
+    for fn in pack.get("completo_only_mods", []):
+        p = mods_dir / fn
+        if p.exists():
+            p.unlink(); removed += 1
+    for fn in pack.get("completo_only_resourcepacks", []):
+        p = rp_dir / fn
+        if p.exists():
+            p.unlink(); removed += 1
+    if sh_dir.exists():
+        for fn in pack.get("completo_only_shaderpacks", []):
+            p = sh_dir / fn
+            if p.exists():
+                p.unlink(); removed += 1
+    (instance_dir / "config" / "oculus.properties").unlink(missing_ok=True)
+    sfv = instance_dir / "config" / "sprezfarview.json"
+    sfv.parent.mkdir(parents=True, exist_ok=True)
+    sfv.write_text(json.dumps({"enabled": True, "preset": "POTATO", "vanillaWorlds": True}, indent=2) + "\n", encoding="utf-8")
+    (instance_dir / f".completo_installed_{pack['version']}").unlink(missing_ok=True)
+    log_cb(f"Cambiado a LITE al instante (-{removed} archivos visuales).")
+
+
+def ensure_loader_installed(
+    pack: dict[str, Any],
+    java_gui: Path,
+    progress_cb: Callable[[float, str], None],
+    log_cb: Callable[[str], None],
+) -> str:
+    import minecraft_launcher_lib as mll
+
+    mc_ver = pack["mc_version"]
+    loader = pack["loader"].lower()
+    loader_ver = pack["loader_version"]
+    version_id = pack["version_id"]
+    if (MC_DIR / "versions" / version_id / f"{version_id}.json").exists():
+        return version_id
+    MC_DIR.mkdir(parents=True, exist_ok=True)
+    java_cli = java_gui.with_name("java.exe")
+    java_str = str(java_cli if java_cli.exists() else java_gui)
+    state = {"max": 100, "status": f"Instalando {loader} {loader_ver}..."}
+
+    def _set_status(s: str) -> None:
+        state["status"] = s
+        log_cb(s)
+
+    cb = {
+        "setStatus": _set_status,
+        "setMax": lambda m: state.__setitem__("max", max(1, m)),
+        "setProgress": lambda p: progress_cb(min(1.0, max(0.0, p / state["max"])), state["status"]),
+    }
+    if loader == "forge":
+        mll.forge.install_forge_version(f"{mc_ver}-{loader_ver}", str(MC_DIR), callback=cb, java=java_str)
+    elif loader == "fabric":
+        mll.fabric.install_fabric(mc_ver, str(MC_DIR), loader_version=loader_ver, callback=cb, java=java_str)
+    elif loader == "neoforge":
+        mll.neoforge.install_neoforge_version(loader_ver, str(MC_DIR), callback=cb, java=java_str)
+    else:
+        mll.install.install_minecraft_version(mc_ver, str(MC_DIR), callback=cb)
+    return version_id
+
+
+# ---------------------------------------------------------------------------
+# Artwork helpers (Pillow hero gradient + rounded thumbnails)
+# ---------------------------------------------------------------------------
+
+def compose_hero_image(img_path: Path, width: int = 820, height: int = 232):
+    from PIL import Image, ImageDraw
+    im = Image.open(img_path).convert("RGBA")
+    # Cover-crop to exact hero size
+    sw, sh = im.size
+    tr, sr = width / height, sw / sh
+    if sr > tr:
+        nw = int(sh * tr)
+        im = im.crop(((sw - nw) // 2, 0, (sw - nw) // 2 + nw, sh))
+    else:
+        nh = int(sw / tr)
+        im = im.crop((0, (sh - nh) // 2, sw, (sh - nh) // 2 + nh))
+    im = im.resize((width, height), Image.Resampling.LANCZOS)
+
+    # Smooth top & bottom dark gradient so overlaid pills/title pop sharply
+    overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    for y in range(height):
+        if y < 65:
+            alpha = int(130 * (1 - y / 65))
+        elif y > height * 0.32:
+            t = (y - height * 0.32) / (height * 0.68)
+            alpha = int(242 * (t ** 1.25))
+        else:
+            alpha = 0
+        draw.line([(0, y), (width, y)], fill=(11, 17, 32, alpha))
+    return Image.alpha_composite(im, overlay)
+
+
+def make_thumb_image(img_path: Path, w: int = 72, h: int = 42, active: bool = False):
+    from PIL import Image, ImageDraw
+    im = Image.open(img_path).convert("RGBA")
+    sw, sh = im.size
+    tr, sr = w / h, sw / sh
+    if sr > tr:
+        nw = int(sh * tr)
+        im = im.crop(((sw - nw) // 2, 0, (sw - nw) // 2 + nw, sh))
+    else:
+        nh = int(sw / tr)
+        im = im.crop((0, (sh - nh) // 2, sw, (sh - nh) // 2 + nh))
+    im = im.resize((w, h), Image.Resampling.LANCZOS)
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, w - 1, h - 1], radius=7, fill=255)
+    out = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    out.paste(im, (0, 0), mask)
+    border_col = (74, 222, 128, 255) if active else (148, 163, 184, 140)
+    ImageDraw.Draw(out).rounded_rectangle([0, 0, w - 1, h - 1], radius=7, outline=border_col, width=2 if active else 1)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Self-test mode (--self-test)
+# ---------------------------------------------------------------------------
+
+def run_self_test() -> int:
+    from PIL import Image
+    import minecraft_launcher_lib as mll
+
+    print(f"Linggango Launcher v{LAUNCHER_VERSION} self-test")
+    # 1. Bundled assets
+    for fn in ("linggango.ico", "linggango_logo.png", "banner_1.jpg", "banner_2.jpg", "banner_3.jpg"):
+        p = resource_path(f"assets/{fn}")
+        assert p.exists(), f"Missing bundled asset: {p}"
+        with Image.open(p) as im:
+            im.verify()
+    print("  [OK] 5 bundled assets verified via Pillow")
+
+    # 2. Live catalog & delta
+    packs_data = fetch_json(DEFAULT_PACKS_URL, timeout=15)
+    assert packs_data.get("packs"), "No packs in packs.json"
+    p0 = packs_data["packs"][0]
+    delta_data = fetch_json(packs_data["delta_manifest_url"], timeout=15)
+    assert isinstance(delta_data.get("mods"), list)
+    print(f"  [OK] packs.json: {p0['id']} ({p0['name']}) | delta_mods={len(delta_data['mods'])}")
+
+    # 3. Microsoft OAuth2 login URL generation (Premium)
+    login_url, state, verifier = mll.microsoft_account.get_secure_login_data(MS_CLIENT_ID, MS_REDIRECT_URI)
+    assert login_url.startswith("https://login.microsoftonline.com/") and state and verifier
+    print("  [OK] Microsoft OAuth2 URL generated (Premium ready)")
+
+    # 4. NBT servers.dat round-trip
+    tmp = BASE_DIR / "_selftest_tmp"
+    tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        sf = tmp / "servers.dat"
+        write_servers_dat(sf, [{"name": "Linggango", "ip": "100.64.0.1:25565", "hidden": 0, "acceptTextures": 1}])
+        assert read_servers_dat(sf)[0]["ip"] == "100.64.0.1:25565"
+        print("  [OK] servers.dat NBT round-trip")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # 5. Java & Tailscale
+    j17 = find_java_major(17)
+    ts_txt, _ = check_tailscale_status()
+    print(f"  [OK] Java 17: {j17} | Red: {ts_txt} | RAM: {get_total_ram_gb()} GB | UUID3={offline_uuid('Linggango')}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# GUI Application — CobbleWorld-Style Hero + Premium / No-Premium
+# ---------------------------------------------------------------------------
+
+def run_gui() -> None:
+    import customtkinter as ctk
+    import minecraft_launcher_lib as mll
+    from PIL import Image
+
+    ctk.set_appearance_mode("dark")
+    ctk.set_default_color_theme("blue")
+
+    cfg = load_config()
+    total_ram = get_total_ram_gb()
+    max_ram_slider = max(6, min(14, total_ram - 2))
+
+    class LinggangoApp(ctk.CTk):
+        def __init__(self) -> None:
+            super().__init__()
+            self.title("Linggango")
+            self.geometry("820x590")
+            self.resizable(False, False)
+            self.configure(fg_color="#0b1120")
+
+            ico_path = resource_path("assets/linggango.ico")
+            if ico_path.exists():
+                try:
+                    self.iconbitmap(str(ico_path))
+                except Exception:
+                    pass
+
+            self.packs_data: dict[str, Any] = {}
+            self.packs_by_name: dict[str, dict[str, Any]] = {}
+            self.ms_account: Optional[dict[str, Any]] = load_ms_account()
+            self.busy = False
+            self.log_history: list[str] = []
+            self.log_win: Optional[ctk.CTkToplevel] = None
+            self.log_box: Optional[ctk.CTkTextbox] = None
+
+            self.banner_paths = [
+                resource_path("assets/banner_1.jpg"),
+                resource_path("assets/banner_2.jpg"),
+                resource_path("assets/banner_3.jpg"),
+            ]
+            self.active_banner_idx = 0
+            self._hero_ctk_img = None
+            self._logo_ctk_img = None
+            self._thumb_ctk_imgs: list[Any] = []
+            self._thumb_btns: list[ctk.CTkButton] = []
+
+            # ---------------- HERO BANNER (820 x 232) ----------------
+            self.hero = ctk.CTkFrame(self, width=820, height=232, corner_radius=0, fg_color="#0b1120")
+            self.hero.pack(fill="x", padx=0, pady=0)
+            self.hero.pack_propagate(False)
+
+            self.hero_bg_lbl = ctk.CTkLabel(self.hero, text="", width=820, height=232)
+            self.hero_bg_lbl.place(x=0, y=0)
+
+            # Top overlay: Modpack dropdown + Tailscale pill
+            self.pack_var = ctk.StringVar(value="Linggango 6.6.9")
+            self.pack_menu = ctk.CTkOptionMenu(
+                self.hero,
+                variable=self.pack_var,
+                values=["Linggango 6.6.9"],
+                command=self._on_pack_changed,
+                width=235,
+                height=30,
+                fg_color="#111827",
+                button_color="#1f2937",
+                button_hover_color="#334155",
+                font=ctk.CTkFont(size=12, weight="bold"),
+            )
+            self.pack_menu.place(x=18, y=14)
+
+            ts_txt, ts_col = check_tailscale_status()
+            self.net_badge = ctk.CTkLabel(
+                self.hero,
+                text=f"●  {ts_txt}",
+                font=ctk.CTkFont(size=11, weight="bold"),
+                text_color=ts_col,
+                fg_color="#111827",
+                corner_radius=12,
+                padx=12,
+                pady=4,
+            )
+            self.net_badge.place(relx=1.0, x=-18, y=14, anchor="ne")
+
+            # Bottom-left overlay: Rounded Logo + Title + Pills
+            logo_path = resource_path("assets/linggango_logo.png")
+            if logo_path.exists():
+                self._logo_ctk_img = ctk.CTkImage(Image.open(logo_path), size=(70, 70))
+                self.logo_lbl = ctk.CTkLabel(self.hero, text="", image=self._logo_ctk_img)
+                self.logo_lbl.place(x=20, y=142)
+
+            self.hero_title = ctk.CTkLabel(
+                self.hero,
+                text="Linggango",
+                font=ctk.CTkFont(size=32, weight="bold"),
+                text_color="#f8fafc",
+                fg_color="transparent",
+            )
+            self.hero_title.place(x=104, y=142)
+
+            self.hero_sub = ctk.CTkLabel(
+                self.hero,
+                text="v6.6.9  ·  Forge 1.20.1  ·  Instancia Aislada",
+                font=ctk.CTkFont(size=12, weight="bold"),
+                text_color="#a7f3d0",
+                fg_color="transparent",
+            )
+            self.hero_sub.place(x=106, y=184)
+
+            # Bottom-right overlay: 3 clickable screenshot thumbnails
+            thumb_frame = ctk.CTkFrame(self.hero, fg_color="transparent")
+            thumb_frame.place(relx=1.0, x=-18, y=166, anchor="ne")
+            for idx in range(len(self.banner_paths)):
+                b = ctk.CTkButton(
+                    thumb_frame,
+                    text="",
+                    width=72,
+                    height=42,
+                    fg_color="transparent",
+                    hover_color="#1f2937",
+                    border_width=0,
+                    corner_radius=8,
+                    command=lambda i=idx: self._select_banner(i),
+                )
+                b.pack(side="left", padx=4)
+                self._thumb_btns.append(b)
+            self._select_banner(0)
+
+            # ---------------- TWO-COLUMN CONTROL DECK ----------------
+            deck = ctk.CTkFrame(self, fg_color="transparent")
+            deck.pack(fill="both", expand=True, padx=18, pady=(16, 10))
+            deck.grid_columnconfigure(0, weight=1, uniform="col")
+            deck.grid_columnconfigure(1, weight=1, uniform="col")
+            deck.grid_rowconfigure(0, weight=1)
+
+            # LEFT CARD: Cuenta (No Premium + Premium Microsoft)
+            acc_card = ctk.CTkFrame(deck, fg_color="#162033", corner_radius=14, border_width=1, border_color="#24324b")
+            acc_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+
+            ctk.CTkLabel(
+                acc_card, text="Cuenta de Minecraft", font=ctk.CTkFont(size=14, weight="bold"), text_color="#f1f5f9"
+            ).pack(anchor="w", padx=16, pady=(14, 8))
+
+            self.auth_var = ctk.StringVar(
+                value="Premium (Microsoft)" if cfg.get("auth_mode") == "microsoft" else "No Premium"
+            )
+            self.auth_seg = ctk.CTkSegmentedButton(
+                acc_card,
+                values=["No Premium", "Premium (Microsoft)"],
+                variable=self.auth_var,
+                command=self._refresh_auth_panel,
+                height=34,
+                selected_color="#2563eb",
+                selected_hover_color="#1d4ed8",
+            )
+            self.auth_seg.pack(fill="x", padx=16, pady=(0, 12))
+
+            self.auth_container = ctk.CTkFrame(acc_card, fg_color="transparent")
+            self.auth_container.pack(fill="both", expand=True, padx=16, pady=(0, 12))
+
+            # Offline widgets
+            self.offline_frame = ctk.CTkFrame(self.auth_container, fg_color="transparent")
+            ctk.CTkLabel(
+                self.offline_frame, text="Nickname (sin cuenta oficial):", font=ctk.CTkFont(size=12), text_color="#cbd5e1"
+            ).pack(anchor="w", pady=(2, 4))
+            self.user_entry = ctk.CTkEntry(
+                self.offline_frame, height=38, placeholder_text="Tu nombre en el juego",
+                fg_color="#0f172a", border_color="#334155", font=ctk.CTkFont(size=13)
+            )
+            self.user_entry.insert(0, str(cfg.get("username", "Jugador")))
+            self.user_entry.pack(fill="x", pady=(0, 8))
+            ctk.CTkLabel(
+                self.offline_frame,
+                text="Compatible con servidores no premium (online-mode=false).",
+                font=ctk.CTkFont(size=11),
+                text_color="#94a3b8",
+                wraplength=330,
+                justify="left",
+            ).pack(anchor="w")
+
+            # Microsoft widgets
+            self.ms_frame = ctk.CTkFrame(self.auth_container, fg_color="transparent")
+            self.ms_status_lbl = ctk.CTkLabel(
+                self.ms_frame, text="", font=ctk.CTkFont(size=12, weight="bold"), text_color="#e2e8f0", wraplength=330, justify="left"
+            )
+            self.ms_status_lbl.pack(anchor="w", pady=(2, 8))
+            self.ms_login_btn = ctk.CTkButton(
+                self.ms_frame,
+                text="Iniciar sesión con Microsoft",
+                height=38,
+                fg_color="#2563eb",
+                hover_color="#1d4ed8",
+                font=ctk.CTkFont(size=13, weight="bold"),
+                command=self._open_ms_login_dialog,
+            )
+            self.ms_logout_btn = ctk.CTkButton(
+                self.ms_frame,
+                text="Cerrar sesión",
+                height=34,
+                fg_color="#334155",
+                hover_color="#475569",
+                command=self._logout_ms,
+            )
+            self.ms_hint_lbl = ctk.CTkLabel(
+                self.ms_frame,
+                text="Usa tu cuenta oficial de Minecraft / Microsoft. Se guarda para que no tengas que volver a entrar.",
+                font=ctk.CTkFont(size=11),
+                text_color="#94a3b8",
+                wraplength=330,
+                justify="left",
+            )
+            self._refresh_auth_panel()
+
+            # RIGHT CARD: Edición y Rendimiento
+            opt_card = ctk.CTkFrame(deck, fg_color="#162033", corner_radius=14, border_width=1, border_color="#24324b")
+            opt_card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+
+            ctk.CTkLabel(
+                opt_card, text="Edición y Rendimiento", font=ctk.CTkFont(size=14, weight="bold"), text_color="#f1f5f9"
+            ).pack(anchor="w", padx=16, pady=(14, 8))
+
+            self.ed_var = ctk.StringVar(
+                value="COMPLETO" if str(cfg.get("edition", "lite")).lower() == "completo" else "LITE"
+            )
+            self.ed_seg = ctk.CTkSegmentedButton(
+                opt_card,
+                values=["LITE", "COMPLETO"],
+                variable=self.ed_var,
+                command=self._on_edition_changed,
+                height=34,
+                selected_color="#16a34a",
+                selected_hover_color="#15803d",
+            )
+            self.ed_seg.pack(fill="x", padx=16, pady=(0, 6))
+
+            self.ed_desc = ctk.CTkLabel(
+                opt_card, text="", font=ctk.CTkFont(size=11), text_color="#94a3b8", wraplength=330, justify="left"
+            )
+            self.ed_desc.pack(anchor="w", padx=16, pady=(0, 10))
+
+            ram_init = min(max_ram_slider, max(4, int(cfg.get("ram_gb", 6))))
+            self.ram_label = ctk.CTkLabel(
+                opt_card, text=f"RAM asignada: {ram_init} GB  (PC: {total_ram} GB)", font=ctk.CTkFont(size=12, weight="bold"), text_color="#e2e8f0"
+            )
+            self.ram_label.pack(anchor="w", padx=16, pady=(2, 2))
+            self.ram_slider = ctk.CTkSlider(
+                opt_card, from_=4, to=max_ram_slider, number_of_steps=max(1, max_ram_slider - 4),
+                command=self._on_ram_changed, button_color="#22c55e", progress_color="#16a34a"
+            )
+            self.ram_slider.set(ram_init)
+            self.ram_slider.pack(fill="x", padx=16, pady=(0, 12))
+
+            self.mp_var = ctk.BooleanVar(value=bool(cfg.get("open_multiplayer", True)))
+            ctk.CTkCheckBox(
+                opt_card,
+                text="Abrir directo en Lista de Servidores",
+                variable=self.mp_var,
+                font=ctk.CTkFont(size=12),
+                checkbox_width=20,
+                checkbox_height=20,
+                fg_color="#16a34a",
+                hover_color="#15803d",
+            ).pack(anchor="w", padx=16, pady=(2, 4))
+            ctk.CTkLabel(
+                opt_card,
+                text="Solo pega la IP del día en Multijugador → Conexión directa.",
+                font=ctk.CTkFont(size=11),
+                text_color="#94a3b8",
+                wraplength=330,
+                justify="left",
+            ).pack(anchor="w", padx=16, pady=(0, 12))
+            self._update_ed_desc()
+
+            # ---------------- BOTTOM ACTION DOCK ----------------
+            dock = ctk.CTkFrame(self, fg_color="#111827", corner_radius=14, border_width=1, border_color="#1f2937")
+            dock.pack(fill="x", padx=18, pady=(0, 16))
+
+            top_prog = ctk.CTkFrame(dock, fg_color="transparent")
+            top_prog.pack(fill="x", padx=16, pady=(10, 4))
+            self.status_lbl = ctk.CTkLabel(
+                top_prog, text="Conectando con GitHub...", font=ctk.CTkFont(size=12), text_color="#38bdf8"
+            )
+            self.status_lbl.pack(side="left")
+            self.ver_lbl = ctk.CTkLabel(
+                top_prog, text=f"v{LAUNCHER_VERSION}", font=ctk.CTkFont(size=11), text_color="#64748b"
+            )
+            self.ver_lbl.pack(side="right")
+
+            self.progress = ctk.CTkProgressBar(dock, height=8, progress_color="#22c55e", fg_color="#1e293b")
+            self.progress.set(0)
+            self.progress.pack(fill="x", padx=16, pady=(0, 10))
+
+            btns = ctk.CTkFrame(dock, fg_color="transparent")
+            btns.pack(fill="x", padx=16, pady=(0, 14))
+
+            self.play_btn = ctk.CTkButton(
+                btns,
+                text="▶   JUGAR",
+                height=46,
+                font=ctk.CTkFont(size=17, weight="bold"),
+                fg_color="#16a34a",
+                hover_color="#15803d",
+                corner_radius=10,
+                command=self._start_play,
+            )
+            self.play_btn.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+            self.sync_btn = ctk.CTkButton(
+                btns, text="🔄 Sync Mods", height=46, width=130, corner_radius=10,
+                fg_color="#1f2937", hover_color="#334155", command=self._start_sync_only
+            )
+            self.sync_btn.pack(side="left", padx=4)
+
+            ctk.CTkButton(
+                btns, text="📁 Carpeta", height=46, width=110, corner_radius=10,
+                fg_color="#1f2937", hover_color="#334155", command=self._open_instance_dir
+            ).pack(side="left", padx=4)
+
+            ctk.CTkButton(
+                btns, text="📋 Log", height=46, width=90, corner_radius=10,
+                fg_color="#1f2937", hover_color="#334155", command=self._toggle_log_window
+            ).pack(side="left", padx=(4, 0))
+
+            threading.Thread(target=self._load_catalog, daemon=True).start()
+
+        # ---------------- UI helpers ----------------
+
+        def _select_banner(self, idx: int) -> None:
+            import customtkinter as ctk
+            if idx < 0 or idx >= len(self.banner_paths) or not self.banner_paths[idx].exists():
+                return
+            self.active_banner_idx = idx
+            hero_pil = compose_hero_image(self.banner_paths[idx], 820, 232)
+            self._hero_ctk_img = ctk.CTkImage(hero_pil, size=(820, 232))
+            self.hero_bg_lbl.configure(image=self._hero_ctk_img)
+
+            self._thumb_ctk_imgs.clear()
+            for i, btn in enumerate(self._thumb_btns):
+                if self.banner_paths[i].exists():
+                    th_pil = make_thumb_image(self.banner_paths[i], 72, 42, active=(i == idx))
+                    ti = ctk.CTkImage(th_pil, size=(72, 42))
+                    self._thumb_ctk_imgs.append(ti)
+                    btn.configure(image=ti)
+
+        def _log(self, msg: str) -> None:
+            line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+            self.log_history.append(line)
+            if len(self.log_history) > 300:
+                self.log_history = self.log_history[-300:]
+
+            def _do() -> None:
+                if self.log_box and self.log_box.winfo_exists():
+                    self.log_box.insert("end", line + "\n")
+                    self.log_box.see("end")
+            self.after(0, _do)
+
+        def _toggle_log_window(self) -> None:
+            import customtkinter as ctk
+            if self.log_win and self.log_win.winfo_exists():
+                self.log_win.focus()
+                return
+            win = ctk.CTkToplevel(self)
+            win.title("Registro — Linggango")
+            win.geometry("680x360")
+            win.configure(fg_color="#0b1120")
+            tb = ctk.CTkTextbox(win, fg_color="#0f172a", text_color="#cbd5e1", font=ctk.CTkFont(family="Consolas", size=11))
+            tb.pack(fill="both", expand=True, padx=12, pady=12)
+            tb.insert("end", "\n".join(self.log_history) + ("\n" if self.log_history else ""))
+            tb.see("end")
+            self.log_win = win
+            self.log_box = tb
+
+        def _set_progress(self, val: float, text: str) -> None:
+            def _do() -> None:
+                self.progress.set(max(0.0, min(1.0, val)))
+                self.status_lbl.configure(text=text)
+            self.after(0, _do)
+
+        def _set_busy(self, flag: bool) -> None:
+            self.busy = flag
+            st = "disabled" if flag else "normal"
+            self.after(0, lambda: (self.play_btn.configure(state=st), self.sync_btn.configure(state=st)))
+
+        def _is_ms_mode(self) -> bool:
+            return "Microsoft" in self.auth_var.get()
+
+        def _current_edition(self) -> str:
+            return "completo" if self.ed_var.get() == "COMPLETO" else "lite"
+
+        def _current_pack(self) -> Optional[dict[str, Any]]:
+            return self.packs_by_name.get(self.pack_var.get())
+
+        def _update_ed_desc(self) -> None:
+            if self._current_edition() == "completo":
+                self.ed_desc.configure(
+                    text="COMPLETO (+52 MB): Shaders Mellow/Bliss, F5 libre, Punchy!, Fresh Animations, Cinematic Interactions y Show the Lyrics."
+                )
+            else:
+                self.ed_desc.configure(
+                    text="LITE (Recomendado): ~421 mods optimizados, sin shaders ni visuales pesados. 100% compatible con el servidor."
+                )
+
+        def _refresh_auth_panel(self, _val: str = "") -> None:
+            self.offline_frame.pack_forget()
+            self.ms_frame.pack_forget()
+            if self._is_ms_mode():
+                self.ms_login_btn.pack_forget()
+                self.ms_logout_btn.pack_forget()
+                self.ms_hint_lbl.pack_forget()
+                if self.ms_account:
+                    self.ms_status_lbl.configure(
+                        text=f"Conectado:  {self.ms_account['name']}", text_color="#4ade80"
+                    )
+                    self.ms_logout_btn.pack(fill="x", pady=(0, 8))
+                else:
+                    self.ms_status_lbl.configure(
+                        text="No has iniciado sesión todavía.", text_color="#fbbf24"
+                    )
+                    self.ms_login_btn.pack(fill="x", pady=(0, 8))
+                self.ms_hint_lbl.pack(anchor="w")
+                self.ms_frame.pack(fill="both", expand=True)
+            else:
+                self.offline_frame.pack(fill="both", expand=True)
+
+        def _logout_ms(self) -> None:
+            clear_ms_account()
+            self.ms_account = None
+            self._log("Sesión de Microsoft cerrada.")
+            self._refresh_auth_panel()
+
+        def _open_ms_login_dialog(self) -> None:
+            import customtkinter as ctk
+            import minecraft_launcher_lib as mll
+
+            login_url, state, code_verifier = mll.microsoft_account.get_secure_login_data(
+                MS_CLIENT_ID, MS_REDIRECT_URI
+            )
+            try:
+                webbrowser.open(login_url)
+            except Exception:
+                pass
+
+            dlg = ctk.CTkToplevel(self)
+            dlg.title("Iniciar sesión con Microsoft")
+            dlg.geometry("560x260")
+            dlg.configure(fg_color="#0f172a")
+            dlg.transient(self)
+            dlg.grab_set()
+
+            ctk.CTkLabel(
+                dlg, text="Inicio de sesión Premium (Microsoft)", font=ctk.CTkFont(size=16, weight="bold")
+            ).pack(anchor="w", padx=18, pady=(16, 6))
+            ctk.CTkLabel(
+                dlg,
+                text=(
+                    "1. Se abrió tu navegador para iniciar sesión en Microsoft.\n"
+                    "2. Al terminar verás una página en blanco (login.live.com/oauth20_desktop.srf?code=...).\n"
+                    "3. Copia la URL completa de la barra de direcciones y pégala aquí:"
+                ),
+                font=ctk.CTkFont(size=12),
+                text_color="#cbd5e1",
+                justify="left",
+            ).pack(anchor="w", padx=18, pady=(0, 10))
+
+            url_entry = ctk.CTkEntry(dlg, height=36, placeholder_text="https://login.live.com/oauth20_desktop.srf?code=...")
+            url_entry.pack(fill="x", padx=18, pady=(0, 6))
+            err_lbl = ctk.CTkLabel(dlg, text="", font=ctk.CTkFont(size=11), text_color="#f87171")
+            err_lbl.pack(anchor="w", padx=18, pady=(0, 8))
+
+            btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+            btn_row.pack(fill="x", padx=18, pady=(0, 14))
+
+            def _reopen() -> None:
+                webbrowser.open(login_url)
+
+            def _confirm() -> None:
+                raw_url = url_entry.get().strip()
+                if not raw_url:
+                    err_lbl.configure(text="Pega la URL de redirección completa.")
+                    return
+                err_lbl.configure(text="Validando cuenta...", text_color="#38bdf8")
+
+                def _worker() -> None:
+                    try:
+                        auth_code = mll.microsoft_account.parse_auth_code_url(raw_url, state)
+                        login_data = mll.microsoft_account.complete_login(
+                            MS_CLIENT_ID, None, MS_REDIRECT_URI, auth_code, code_verifier
+                        )
+                        acc = {
+                            "name": login_data["name"],
+                            "id": login_data["id"],
+                            "access_token": login_data["access_token"],
+                            "refresh_token": login_data["refresh_token"],
+                        }
+                        save_ms_account(acc)
+                        self.ms_account = acc
+                        self._log(f"Cuenta Microsoft conectada: {acc['name']}")
+                        self.after(0, lambda: (self._refresh_auth_panel(), dlg.destroy()))
+                    except Exception as e:
+                        self.after(0, lambda: err_lbl.configure(text=f"Error: {e}", text_color="#f87171"))
+
+                threading.Thread(target=_worker, daemon=True).start()
+
+            ctk.CTkButton(btn_row, text="Abrir navegador otra vez", fg_color="#334155", hover_color="#475569", command=_reopen).pack(side="left")
+            ctk.CTkButton(btn_row, text="Confirmar", fg_color="#16a34a", hover_color="#15803d", font=ctk.CTkFont(weight="bold"), command=_confirm).pack(side="right")
+
+        def _on_ram_changed(self, v: float) -> None:
+            gb = int(round(v))
+            self.ram_label.configure(text=f"RAM asignada: {gb} GB  (PC: {total_ram} GB)")
+
+        def _on_edition_changed(self, _val: str) -> None:
+            self._update_ed_desc()
+            pack = self._current_pack()
+            if pack:
+                rec = pack.get("recommended_ram_completo", 7) if self._current_edition() == "completo" else pack.get("recommended_ram_lite", 6)
+                rec = min(max_ram_slider, max(4, int(rec)))
+                self.ram_slider.set(rec)
+                self._on_ram_changed(rec)
+
+        def _on_pack_changed(self, name: str) -> None:
+            pack = self.packs_by_name.get(name)
+            if not pack:
+                return
+            short_title = pack.get("short_name") or pack["name"].split(" (")[0]
+            self.title(short_title)
+            self.hero_title.configure(text=short_title)
+            loader_lbl = f"{pack['loader'].capitalize()} {pack['mc_version']}"
+            self.hero_sub.configure(text=f"v{pack['version']}  ·  {loader_lbl}  ·  Instancia Aislada")
+
+        def _persist_ui(self) -> None:
+            cfg["auth_mode"] = "microsoft" if self._is_ms_mode() else "offline"
+            cfg["username"] = self.user_entry.get().strip() or "Jugador"
+            cfg["edition"] = self._current_edition()
+            cfg["ram_gb"] = int(round(self.ram_slider.get()))
+            cfg["open_multiplayer"] = bool(self.mp_var.get())
+            pack = self._current_pack()
+            if pack:
+                cfg["selected_pack"] = pack["id"]
+            save_config(cfg)
+
+        def _load_catalog(self) -> None:
+            self._log("Obteniendo catálogo packs.json desde GitHub...")
+            url = cfg.get("packs_url", DEFAULT_PACKS_URL)
+            data = None
+            try:
+                data = fetch_json(url, timeout=12)
+                CACHE_DIR.mkdir(parents=True, exist_ok=True)
+                CACHE_PACKS_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            except Exception as e:
+                self._log(f"Sin conexión al catálogo ({e}), usando caché local.")
+                if CACHE_PACKS_PATH.exists():
+                    data = json.loads(CACHE_PACKS_PATH.read_text(encoding="utf-8"))
+            if not data or not data.get("packs"):
+                self._set_progress(0, "Sin conexión: no se pudo cargar packs.json.")
+                return
+            self.packs_data = data
+            self.packs_by_name = {p["name"]: p for p in data["packs"]}
+            names = list(self.packs_by_name.keys())
+            selected_name = names[0]
+            saved_id = cfg.get("selected_pack", "")
+            for p in data["packs"]:
+                if p["id"] == saved_id:
+                    selected_name = p["name"]
+                    break
+            lv = data.get("launcher_latest_version", LAUNCHER_VERSION)
+            if lv != LAUNCHER_VERSION:
+                self._log(f"Nueva versión disponible: v{lv} ({data.get('launcher_download_url','')})")
+
+            def _apply() -> None:
+                self.pack_menu.configure(values=names)
+                self.pack_var.set(selected_name)
+                self._on_pack_changed(selected_name)
+                self._set_progress(1.0, "Listo para jugar.")
+                self._log(f"Catálogo listo ({len(names)} modpack(s)).")
+            self.after(0, _apply)
+
+        def _open_instance_dir(self) -> None:
+            pack = self._current_pack()
+            target = INSTANCES_DIR / (pack["id"] if pack else "")
+            target.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(target))
+
+        def _start_sync_only(self) -> None:
+            if self.busy:
+                return
+            pack = self._current_pack()
+            if not pack:
+                return
+            self._persist_ui()
+            self._set_busy(True)
+            threading.Thread(target=self._run_sync_only, args=(pack,), daemon=True).start()
+
+        def _run_sync_only(self, pack: dict[str, Any]) -> None:
+            try:
+                inst = INSTANCES_DIR / pack["id"]
+                delta_url = self.packs_data.get("delta_manifest_url", "")
+                if delta_url:
+                    self._set_progress(0.3, "Sincronizando mods extra...")
+                    a, r = sync_delta_mods(delta_url, inst, self._current_edition(), self._set_progress, self._log)
+                    self._log(f"Sync OK: +{a} añadidos, -{r} quitados.")
+                    self._set_progress(1.0, f"Mods al día (+{a} / -{r}).")
+            except Exception as e:
+                self._log(f"ERROR sync: {e}")
+                self._set_progress(0, f"Error: {e}")
+            finally:
+                self._set_busy(False)
+
+        def _start_play(self) -> None:
+            if self.busy:
+                return
+            pack = self._current_pack()
+            if not pack:
+                self._set_progress(0, "Espera un segundo a que cargue el catálogo.")
+                return
+            if self._is_ms_mode():
+                if not self.ms_account:
+                    self._set_progress(0, "Inicia sesión con Microsoft o cambia a No Premium.")
+                    self._open_ms_login_dialog()
+                    return
+            else:
+                if len(self.user_entry.get().strip()) < 2:
+                    self._set_progress(0, "Escribe un nickname válido (mínimo 2 letras).")
+                    return
+            self._persist_ui()
+            self._set_busy(True)
+            threading.Thread(target=self._run_play, args=(pack,), daemon=True).start()
+
+        def _resolve_auth_options(self) -> dict[str, str]:
+            import minecraft_launcher_lib as mll
+            if self._is_ms_mode() and self.ms_account:
+                self._set_progress(0.03, "Verificando sesión de Microsoft...")
+                try:
+                    ref = mll.microsoft_account.complete_refresh(
+                        MS_CLIENT_ID, None, MS_REDIRECT_URI, self.ms_account["refresh_token"]
+                    )
+                    acc = {
+                        "name": ref["name"],
+                        "id": ref["id"],
+                        "access_token": ref["access_token"],
+                        "refresh_token": ref["refresh_token"],
+                    }
+                    save_ms_account(acc)
+                    self.ms_account = acc
+                    self.after(0, self._refresh_auth_panel)
+                except Exception as e:
+                    raise RuntimeError(f"La sesión de Microsoft expiró; vuelve a iniciar sesión. ({e})")
+                return {
+                    "username": acc["name"],
+                    "uuid": acc["id"],
+                    "token": acc["access_token"],
+                }
+            name = self.user_entry.get().strip() or "Jugador"
+            return {"username": name, "uuid": offline_uuid(name), "token": "0"}
+
+        def _run_play(self, pack: dict[str, Any]) -> None:
+            import minecraft_launcher_lib as mll
+            try:
+                auth_opts = self._resolve_auth_options()
+                edition = self._current_edition()
+                ram_gb = int(round(self.ram_slider.get()))
+                inst = INSTANCES_DIR / pack["id"]
+                inst.mkdir(parents=True, exist_ok=True)
+                downloads = BASE_DIR / "downloads"
+                downloads.mkdir(parents=True, exist_ok=True)
+
+                # 1. Java
+                self._set_progress(0.08, f"Verificando Java {pack['java_major']}...")
+                java_gui = ensure_java(int(pack["java_major"]), self._set_progress)
+                self._log(f"Java listo: {java_gui}")
+
+                # 2. Base LITE pack
+                base_marker = inst / f".base_installed_{pack['version']}"
+                if not base_marker.exists():
+                    base_zip = downloads / f"{pack['id']}-base.zip"
+                    self._log("Descargando paquete base LITE (solo la primera vez)...")
+                    download_stream(
+                        pack["base_zip_url"], base_zip, self._set_progress,
+                        label="Base LITE", expected_sha256=pack.get("base_zip_sha256", "")
+                    )
+                    extract_zip_smart(base_zip, inst, self._set_progress, label="Extrayendo base")
+                    base_zip.unlink(missing_ok=True)
+                    base_marker.write_text(time.strftime("%Y-%m-%dT%H:%M:%S"), encoding="utf-8")
+                    self._log("Base LITE instalada correctamente.")
+
+                # 3. Edition addon / toggle
+                comp_marker = inst / f".completo_installed_{pack['version']}"
+                if edition == "completo":
+                    if not comp_marker.exists() and pack.get("completo_addon_url"):
+                        addon_zip = downloads / f"{pack['id']}-completo-addon.zip"
+                        self._log("Descargando complemento COMPLETO (~52 MB)...")
+                        download_stream(
+                            pack["completo_addon_url"], addon_zip, self._set_progress,
+                            label="Addon COMPLETO", expected_sha256=pack.get("completo_addon_sha256", "")
+                        )
+                        extract_zip_smart(addon_zip, inst, self._set_progress, label="Aplicando COMPLETO")
+                        addon_zip.unlink(missing_ok=True)
+                        comp_marker.write_text(time.strftime("%Y-%m-%dT%H:%M:%S"), encoding="utf-8")
+                        self._log("Edición COMPLETO lista.")
+                elif comp_marker.exists():
+                    switch_to_lite_cleanup(inst, pack, self._log)
+
+                # 4. Delta mods sync
+                delta_url = self.packs_data.get("delta_manifest_url", "")
+                if delta_url:
+                    self._set_progress(0.80, "Comprobando mods extra...")
+                    a, r = sync_delta_mods(delta_url, inst, edition, self._set_progress, self._log)
+                    if a or r:
+                        self._log(f"Mods extra sincronizados: +{a}, -{r}")
+
+                # 5. Optional servers.dat (only if packs.json specifies a real IP) + direct Multiplayer screen
+                srv_info = pack.get("server", {})
+                sync_optional_server_entry(inst, srv_info.get("name", pack["name"]), srv_info.get("ip", ""))
+                set_auto_multiplayer_layout(inst, bool(self.mp_var.get()))
+
+                # 6. Install MC + loader
+                self._set_progress(0.85, f"Preparando {pack['loader']} {pack['loader_version']}...")
+                version_id = ensure_loader_installed(pack, java_gui, self._set_progress, self._log)
+
+                # 7. Launch game
+                xms = max(2, min(4, ram_gb // 2))
+                jvm_args = [
+                    f"-Xmx{ram_gb}G", f"-Xms{xms}G",
+                    "-XX:+UseG1GC", "-XX:+ParallelRefProcEnabled", "-XX:MaxGCPauseMillis=50",
+                    "-XX:+UnlockExperimentalVMOptions", "-XX:+DisableExplicitGC",
+                    "-XX:G1NewSizePercent=30", "-XX:G1MaxNewSizePercent=40", "-XX:G1HeapRegionSize=8M",
+                    "-XX:G1ReservePercent=20", "-XX:G1MixedGCCountTarget=4",
+                    "-XX:InitiatingHeapOccupancyPercent=15", "-XX:G1MixedGCLiveThresholdPercent=90",
+                    "-XX:SurvivorRatio=32",
+                ]
+                options = {
+                    **auth_opts,
+                    "executablePath": str(java_gui),
+                    "jvmArguments": jvm_args,
+                    "gameDirectory": str(inst),
+                    "launcherName": "Linggango",
+                    "launcherVersion": LAUNCHER_VERSION,
+                }
+                cmd = mll.command.get_minecraft_command(version_id, str(MC_DIR), options)
+                self._log(f"Iniciando {pack['name']} ({edition.upper()}, {ram_gb} GB) como '{auth_opts['username']}'...")
+                self._set_progress(1.0, "¡Abriendo Minecraft!")
+                subprocess.Popen(cmd, cwd=str(inst), creationflags=(0x00000008 if os.name == "nt" else 0))
+                time.sleep(2.0)
+                self._set_progress(1.0, "Juego iniciado. ¡A disfrutar!")
+            except Exception as e:
+                self._log(f"ERROR: {e}")
+                self._set_progress(0, f"Error: {e}")
+            finally:
+                self._set_busy(False)
+
+    app = LinggangoApp()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    if "--self-test" in sys.argv:
+        sys.exit(run_self_test())
+    run_gui()

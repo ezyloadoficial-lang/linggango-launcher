@@ -1,5 +1,5 @@
 """
-Linggango Launcher v1.2.0 — Open Source Multi-Modpack Launcher (Premium & No Premium)
+Linggango Launcher v1.2.1 — Open Source Multi-Modpack Launcher (Premium & No Premium)
 Powered by minecraft-launcher-lib + CustomTkinter + Pillow.
 Supports official Microsoft accounts AND offline/non-premium nicknames,
 isolated instances per modpack, LITE/COMPLETO switching, fast resumable downloads,
@@ -30,7 +30,7 @@ from typing import Any, Callable, Optional
 
 import requests
 
-LAUNCHER_VERSION = "1.2.0"
+LAUNCHER_VERSION = "1.2.1"
 DEFAULT_PACKS_URL = (
     "https://raw.githubusercontent.com/ezyloadoficial-lang/linggango-launcher/main/launcher/packs.json"
 )
@@ -944,6 +944,45 @@ def switch_to_lite_cleanup(instance_dir: Path, pack: dict[str, Any], log_cb: Cal
     log_cb(f"Cambiado a LITE al instante (-{removed} archivos visuales).")
 
 
+def _is_mc_base_complete(mc_ver: str) -> bool:
+    v_dir = MC_DIR / "versions" / mc_ver
+    v_json = v_dir / f"{mc_ver}.json"
+    v_jar = v_dir / f"{mc_ver}.jar"
+    if not (v_json.exists() and v_jar.exists()):
+        return False
+    try:
+        data = json.loads(v_json.read_text(encoding="utf-8"))
+        idx_id = str(data.get("assetIndex", {}).get("id", ""))
+        if idx_id and not (MC_DIR / "assets" / "indexes" / f"{idx_id}.json").exists():
+            return False
+    except Exception:
+        return False
+    return True
+
+
+def _is_loader_complete(version_id: str) -> bool:
+    import minecraft_launcher_lib as mll
+
+    v_json = MC_DIR / "versions" / version_id / f"{version_id}.json"
+    if not v_json.exists():
+        return False
+    try:
+        cmd = mll.command.get_minecraft_command(
+            version_id,
+            str(MC_DIR),
+            {"username": "Check", "uuid": "0", "token": "0"},
+        )
+        for flag in ("-cp", "-p"):
+            if flag in cmd:
+                raw_paths = cmd[cmd.index(flag) + 1]
+                for p in raw_paths.split(os.pathsep):
+                    if p and not Path(p).exists():
+                        return False
+    except Exception:
+        return False
+    return True
+
+
 def seed_from_existing_minecraft(mc_ver: str, version_id: str, log_cb: Callable[[str], None]) -> None:
     """Copy already-installed version/libraries/assets from %APPDATA%\\.minecraft (read-only)."""
     src_mc = APPDATA / ".minecraft"
@@ -956,7 +995,8 @@ def seed_from_existing_minecraft(mc_ver: str, version_id: str, log_cb: Callable[
     for vid in (mc_ver, version_id):
         sv = src_mc / "versions" / vid
         dv = MC_DIR / "versions" / vid
-        if sv.exists() and not dv.exists():
+        # Never seed a partial version folder lacking its manifest JSON (e.g. SKlauncher cache)
+        if sv.exists() and (sv / f"{vid}.json").exists() and not (dv / f"{vid}.json").exists():
             shutil.copytree(sv, dv, dirs_exist_ok=True)
             copied += 1
     slib = src_mc / "libraries"
@@ -971,27 +1011,29 @@ def seed_from_existing_minecraft(mc_ver: str, version_id: str, log_cb: Callable[
                     copied += 1
     # Copy matching asset index + referenced objects if present
     try:
-        vj = json.loads((src_mc / "versions" / mc_ver / f"{mc_ver}.json").read_text(encoding="utf-8"))
-        idx_id = str(vj.get("assetIndex", {}).get("id", ""))
-        if idx_id:
-            sidx = src_mc / "assets" / "indexes" / f"{idx_id}.json"
-            if sidx.exists():
-                didx = MC_DIR / "assets" / "indexes" / f"{idx_id}.json"
-                didx.parent.mkdir(parents=True, exist_ok=True)
-                if not didx.exists():
-                    shutil.copy2(sidx, didx)
-                data = json.loads(sidx.read_text(encoding="utf-8"))
-                sobj = src_mc / "assets" / "objects"
-                dobj = MC_DIR / "assets" / "objects"
-                for info in data.get("objects", {}).values():
-                    h = info.get("hash", "")
-                    if len(h) >= 2:
-                        sf = sobj / h[:2] / h
-                        df = dobj / h[:2] / h
-                        if sf.exists() and not df.exists():
-                            df.parent.mkdir(parents=True, exist_ok=True)
-                            shutil.copy2(sf, df)
-                            copied += 1
+        mc_json = src_mc / "versions" / mc_ver / f"{mc_ver}.json"
+        if mc_json.exists():
+            vj = json.loads(mc_json.read_text(encoding="utf-8"))
+            idx_id = str(vj.get("assetIndex", {}).get("id", ""))
+            if idx_id:
+                sidx = src_mc / "assets" / "indexes" / f"{idx_id}.json"
+                if sidx.exists():
+                    didx = MC_DIR / "assets" / "indexes" / f"{idx_id}.json"
+                    didx.parent.mkdir(parents=True, exist_ok=True)
+                    if not didx.exists():
+                        shutil.copy2(sidx, didx)
+                    data = json.loads(sidx.read_text(encoding="utf-8"))
+                    sobj = src_mc / "assets" / "objects"
+                    dobj = MC_DIR / "assets" / "objects"
+                    for info in data.get("objects", {}).values():
+                        h = info.get("hash", "")
+                        if len(h) >= 2:
+                            sf = sobj / h[:2] / h
+                            df = dobj / h[:2] / h
+                            if sf.exists() and not df.exists():
+                                df.parent.mkdir(parents=True, exist_ok=True)
+                                shutil.copy2(sf, df)
+                                copied += 1
     except Exception:
         pass
     if copied:
@@ -1011,8 +1053,7 @@ def ensure_loader_installed(
     loader_ver = pack["loader_version"]
     version_id = pack["version_id"]
     seed_from_existing_minecraft(mc_ver, version_id, log_cb)
-    if (MC_DIR / "versions" / version_id / f"{version_id}.json").exists():
-        return version_id
+
     MC_DIR.mkdir(parents=True, exist_ok=True)
     java_cli = java_gui.with_name("java.exe")
     java_str = str(java_cli if java_cli.exists() else java_gui)
@@ -1027,14 +1068,21 @@ def ensure_loader_installed(
         "setMax": lambda m: state.__setitem__("max", max(1, m)),
         "setProgress": lambda p: progress_cb(min(1.0, max(0.0, p / state["max"])), state["status"]),
     }
-    if loader == "forge":
-        mll.forge.install_forge_version(f"{mc_ver}-{loader_ver}", str(MC_DIR), callback=cb, java=java_str)
-    elif loader == "fabric":
-        mll.fabric.install_fabric(mc_ver, str(MC_DIR), loader_version=loader_ver, callback=cb, java=java_str)
-    elif loader == "neoforge":
-        mll.neoforge.install_neoforge_version(loader_ver, str(MC_DIR), callback=cb, java=java_str)
-    else:
+
+    # Always verify vanilla base manifest, jar, libraries & asset index exist
+    if not _is_mc_base_complete(mc_ver):
+        log_cb(f"Completando archivos base de Minecraft {mc_ver} (manifest, assets, librerías)...")
         mll.install.install_minecraft_version(mc_ver, str(MC_DIR), callback=cb)
+
+    # Verify loader manifest + every classpath jar exists on disk
+    if not _is_loader_complete(version_id):
+        log_cb(f"Instalando/reparando {loader} {loader_ver}...")
+        if loader == "forge":
+            mll.forge.install_forge_version(f"{mc_ver}-{loader_ver}", str(MC_DIR), callback=cb, java=java_str)
+        elif loader == "fabric":
+            mll.fabric.install_fabric(mc_ver, str(MC_DIR), loader_version=loader_ver, callback=cb, java=java_str)
+        elif loader == "neoforge":
+            mll.neoforge.install_neoforge_version(loader_ver, str(MC_DIR), callback=cb, java=java_str)
     return version_id
 
 

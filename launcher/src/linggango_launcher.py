@@ -1,5 +1,5 @@
 """
-Linggango Launcher v1.1.0 — Open Source Multi-Modpack Launcher (Premium & No Premium)
+Linggango Launcher v1.1.1 — Open Source Multi-Modpack Launcher (Premium & No Premium)
 Powered by minecraft-launcher-lib + CustomTkinter + Pillow.
 Supports official Microsoft accounts AND offline/non-premium nicknames,
 isolated instances per modpack, LITE/COMPLETO switching, and live delta mod sync.
@@ -24,7 +24,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-LAUNCHER_VERSION = "1.1.0"
+LAUNCHER_VERSION = "1.1.1"
 DEFAULT_PACKS_URL = (
     "https://raw.githubusercontent.com/ezyloadoficial-lang/linggango-launcher/main/launcher/packs.json"
 )
@@ -563,7 +563,7 @@ def ensure_loader_installed(
 # Artwork helpers (Pillow hero gradient + rounded thumbnails)
 # ---------------------------------------------------------------------------
 
-def compose_hero_image(img_path: Path, width: int = 820, height: int = 232):
+def compose_hero_image(img_path: Path, width: int = 820, height: int = 192):
     from PIL import Image, ImageDraw
     im = Image.open(img_path).convert("RGBA")
     # Cover-crop to exact hero size
@@ -592,7 +592,7 @@ def compose_hero_image(img_path: Path, width: int = 820, height: int = 232):
     return Image.alpha_composite(im, overlay)
 
 
-def make_thumb_image(img_path: Path, w: int = 72, h: int = 42, active: bool = False):
+def make_thumb_image(img_path: Path, w: int = 68, h: int = 40, active: bool = False):
     from PIL import Image, ImageDraw
     im = Image.open(img_path).convert("RGBA")
     sw, sh = im.size
@@ -681,8 +681,9 @@ def run_gui() -> None:
         def __init__(self) -> None:
             super().__init__()
             self.title("Linggango")
-            self.geometry("820x590")
-            self.resizable(False, False)
+            self.geometry("820x610")
+            self.minsize(780, 560)
+            self.resizable(True, True)
             self.configure(fg_color="#0b1120")
 
             ico_path = resource_path("assets/linggango.ico")
@@ -711,12 +712,12 @@ def run_gui() -> None:
             self._thumb_ctk_imgs: list[Any] = []
             self._thumb_btns: list[ctk.CTkButton] = []
 
-            # ---------------- HERO BANNER (820 x 232) ----------------
-            self.hero = ctk.CTkFrame(self, width=820, height=232, corner_radius=0, fg_color="#0b1120")
-            self.hero.pack(fill="x", padx=0, pady=0)
+            # ---------------- HERO BANNER (820 x 192) ----------------
+            self.hero = ctk.CTkFrame(self, width=820, height=192, corner_radius=0, fg_color="#0b1120")
+            self.hero.pack(side="top", fill="x", padx=0, pady=0)
             self.hero.pack_propagate(False)
 
-            self.hero_bg_lbl = ctk.CTkLabel(self.hero, text="", width=820, height=232)
+            self.hero_bg_lbl = ctk.CTkLabel(self.hero, text="", width=820, height=192)
             self.hero_bg_lbl.place(x=0, y=0)
 
             # Top overlay: Modpack dropdown + Tailscale pill
@@ -733,7 +734,7 @@ def run_gui() -> None:
                 button_hover_color="#334155",
                 font=ctk.CTkFont(size=12, weight="bold"),
             )
-            self.pack_menu.place(x=18, y=14)
+            self.pack_menu.place(x=18, y=12)
 
             ts_txt, ts_col = check_tailscale_status()
             self.net_badge = ctk.CTkLabel(
@@ -746,23 +747,23 @@ def run_gui() -> None:
                 padx=12,
                 pady=4,
             )
-            self.net_badge.place(relx=1.0, x=-18, y=14, anchor="ne")
+            self.net_badge.place(relx=1.0, x=-18, y=12, anchor="ne")
 
             # Bottom-left overlay: Rounded Logo + Title + Pills
             logo_path = resource_path("assets/linggango_logo.png")
             if logo_path.exists():
-                self._logo_ctk_img = ctk.CTkImage(Image.open(logo_path), size=(70, 70))
+                self._logo_ctk_img = ctk.CTkImage(Image.open(logo_path), size=(62, 62))
                 self.logo_lbl = ctk.CTkLabel(self.hero, text="", image=self._logo_ctk_img)
-                self.logo_lbl.place(x=20, y=142)
+                self.logo_lbl.place(x=20, y=114)
 
             self.hero_title = ctk.CTkLabel(
                 self.hero,
                 text="Linggango",
-                font=ctk.CTkFont(size=32, weight="bold"),
+                font=ctk.CTkFont(size=28, weight="bold"),
                 text_color="#f8fafc",
                 fg_color="transparent",
             )
-            self.hero_title.place(x=104, y=142)
+            self.hero_title.place(x=96, y=114)
 
             self.hero_sub = ctk.CTkLabel(
                 self.hero,
@@ -771,17 +772,17 @@ def run_gui() -> None:
                 text_color="#a7f3d0",
                 fg_color="transparent",
             )
-            self.hero_sub.place(x=106, y=184)
+            self.hero_sub.place(x=98, y=152)
 
             # Bottom-right overlay: 3 clickable screenshot thumbnails
             thumb_frame = ctk.CTkFrame(self.hero, fg_color="transparent")
-            thumb_frame.place(relx=1.0, x=-18, y=166, anchor="ne")
+            thumb_frame.place(relx=1.0, x=-18, y=134, anchor="ne")
             for idx in range(len(self.banner_paths)):
                 b = ctk.CTkButton(
                     thumb_frame,
                     text="",
-                    width=72,
-                    height=42,
+                    width=68,
+                    height=40,
                     fg_color="transparent",
                     hover_color="#1f2937",
                     border_width=0,
@@ -792,157 +793,12 @@ def run_gui() -> None:
                 self._thumb_btns.append(b)
             self._select_banner(0)
 
-            # ---------------- TWO-COLUMN CONTROL DECK ----------------
-            deck = ctk.CTkFrame(self, fg_color="transparent")
-            deck.pack(fill="both", expand=True, padx=18, pady=(16, 10))
-            deck.grid_columnconfigure(0, weight=1, uniform="col")
-            deck.grid_columnconfigure(1, weight=1, uniform="col")
-            deck.grid_rowconfigure(0, weight=1)
-
-            # LEFT CARD: Cuenta (No Premium + Premium Microsoft)
-            acc_card = ctk.CTkFrame(deck, fg_color="#162033", corner_radius=14, border_width=1, border_color="#24324b")
-            acc_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-
-            ctk.CTkLabel(
-                acc_card, text="Cuenta de Minecraft", font=ctk.CTkFont(size=14, weight="bold"), text_color="#f1f5f9"
-            ).pack(anchor="w", padx=16, pady=(14, 8))
-
-            self.auth_var = ctk.StringVar(
-                value="Premium (Microsoft)" if cfg.get("auth_mode") == "microsoft" else "No Premium"
-            )
-            self.auth_seg = ctk.CTkSegmentedButton(
-                acc_card,
-                values=["No Premium", "Premium (Microsoft)"],
-                variable=self.auth_var,
-                command=self._refresh_auth_panel,
-                height=34,
-                selected_color="#2563eb",
-                selected_hover_color="#1d4ed8",
-            )
-            self.auth_seg.pack(fill="x", padx=16, pady=(0, 12))
-
-            self.auth_container = ctk.CTkFrame(acc_card, fg_color="transparent")
-            self.auth_container.pack(fill="both", expand=True, padx=16, pady=(0, 12))
-
-            # Offline widgets
-            self.offline_frame = ctk.CTkFrame(self.auth_container, fg_color="transparent")
-            ctk.CTkLabel(
-                self.offline_frame, text="Nickname (sin cuenta oficial):", font=ctk.CTkFont(size=12), text_color="#cbd5e1"
-            ).pack(anchor="w", pady=(2, 4))
-            self.user_entry = ctk.CTkEntry(
-                self.offline_frame, height=38, placeholder_text="Tu nombre en el juego",
-                fg_color="#0f172a", border_color="#334155", font=ctk.CTkFont(size=13)
-            )
-            self.user_entry.insert(0, str(cfg.get("username", "Jugador")))
-            self.user_entry.pack(fill="x", pady=(0, 8))
-            ctk.CTkLabel(
-                self.offline_frame,
-                text="Compatible con servidores no premium (online-mode=false).",
-                font=ctk.CTkFont(size=11),
-                text_color="#94a3b8",
-                wraplength=330,
-                justify="left",
-            ).pack(anchor="w")
-
-            # Microsoft widgets
-            self.ms_frame = ctk.CTkFrame(self.auth_container, fg_color="transparent")
-            self.ms_status_lbl = ctk.CTkLabel(
-                self.ms_frame, text="", font=ctk.CTkFont(size=12, weight="bold"), text_color="#e2e8f0", wraplength=330, justify="left"
-            )
-            self.ms_status_lbl.pack(anchor="w", pady=(2, 8))
-            self.ms_login_btn = ctk.CTkButton(
-                self.ms_frame,
-                text="Iniciar sesión con Microsoft",
-                height=38,
-                fg_color="#2563eb",
-                hover_color="#1d4ed8",
-                font=ctk.CTkFont(size=13, weight="bold"),
-                command=self._open_ms_login_dialog,
-            )
-            self.ms_logout_btn = ctk.CTkButton(
-                self.ms_frame,
-                text="Cerrar sesión",
-                height=34,
-                fg_color="#334155",
-                hover_color="#475569",
-                command=self._logout_ms,
-            )
-            self.ms_hint_lbl = ctk.CTkLabel(
-                self.ms_frame,
-                text="Usa tu cuenta oficial de Minecraft / Microsoft. Se guarda para que no tengas que volver a entrar.",
-                font=ctk.CTkFont(size=11),
-                text_color="#94a3b8",
-                wraplength=330,
-                justify="left",
-            )
-            self._refresh_auth_panel()
-
-            # RIGHT CARD: Edición y Rendimiento
-            opt_card = ctk.CTkFrame(deck, fg_color="#162033", corner_radius=14, border_width=1, border_color="#24324b")
-            opt_card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
-
-            ctk.CTkLabel(
-                opt_card, text="Edición y Rendimiento", font=ctk.CTkFont(size=14, weight="bold"), text_color="#f1f5f9"
-            ).pack(anchor="w", padx=16, pady=(14, 8))
-
-            self.ed_var = ctk.StringVar(
-                value="COMPLETO" if str(cfg.get("edition", "lite")).lower() == "completo" else "LITE"
-            )
-            self.ed_seg = ctk.CTkSegmentedButton(
-                opt_card,
-                values=["LITE", "COMPLETO"],
-                variable=self.ed_var,
-                command=self._on_edition_changed,
-                height=34,
-                selected_color="#16a34a",
-                selected_hover_color="#15803d",
-            )
-            self.ed_seg.pack(fill="x", padx=16, pady=(0, 6))
-
-            self.ed_desc = ctk.CTkLabel(
-                opt_card, text="", font=ctk.CTkFont(size=11), text_color="#94a3b8", wraplength=330, justify="left"
-            )
-            self.ed_desc.pack(anchor="w", padx=16, pady=(0, 10))
-
-            ram_init = min(max_ram_slider, max(4, int(cfg.get("ram_gb", 6))))
-            self.ram_label = ctk.CTkLabel(
-                opt_card, text=f"RAM asignada: {ram_init} GB  (PC: {total_ram} GB)", font=ctk.CTkFont(size=12, weight="bold"), text_color="#e2e8f0"
-            )
-            self.ram_label.pack(anchor="w", padx=16, pady=(2, 2))
-            self.ram_slider = ctk.CTkSlider(
-                opt_card, from_=4, to=max_ram_slider, number_of_steps=max(1, max_ram_slider - 4),
-                command=self._on_ram_changed, button_color="#22c55e", progress_color="#16a34a"
-            )
-            self.ram_slider.set(ram_init)
-            self.ram_slider.pack(fill="x", padx=16, pady=(0, 12))
-
-            self.mp_var = ctk.BooleanVar(value=bool(cfg.get("open_multiplayer", True)))
-            ctk.CTkCheckBox(
-                opt_card,
-                text="Abrir directo en Lista de Servidores",
-                variable=self.mp_var,
-                font=ctk.CTkFont(size=12),
-                checkbox_width=20,
-                checkbox_height=20,
-                fg_color="#16a34a",
-                hover_color="#15803d",
-            ).pack(anchor="w", padx=16, pady=(2, 4))
-            ctk.CTkLabel(
-                opt_card,
-                text="Solo pega la IP del día en Multijugador → Conexión directa.",
-                font=ctk.CTkFont(size=11),
-                text_color="#94a3b8",
-                wraplength=330,
-                justify="left",
-            ).pack(anchor="w", padx=16, pady=(0, 12))
-            self._update_ed_desc()
-
-            # ---------------- BOTTOM ACTION DOCK ----------------
+            # ---------------- BOTTOM ACTION DOCK (packed FIRST so it is never clipped) ----------------
             dock = ctk.CTkFrame(self, fg_color="#111827", corner_radius=14, border_width=1, border_color="#1f2937")
-            dock.pack(fill="x", padx=18, pady=(0, 16))
+            dock.pack(side="bottom", fill="x", padx=18, pady=(0, 14))
 
             top_prog = ctk.CTkFrame(dock, fg_color="transparent")
-            top_prog.pack(fill="x", padx=16, pady=(10, 4))
+            top_prog.pack(fill="x", padx=16, pady=(8, 4))
             self.status_lbl = ctk.CTkLabel(
                 top_prog, text="Conectando con GitHub...", font=ctk.CTkFont(size=12), text_color="#38bdf8"
             )
@@ -954,10 +810,10 @@ def run_gui() -> None:
 
             self.progress = ctk.CTkProgressBar(dock, height=8, progress_color="#22c55e", fg_color="#1e293b")
             self.progress.set(0)
-            self.progress.pack(fill="x", padx=16, pady=(0, 10))
+            self.progress.pack(fill="x", padx=16, pady=(0, 8))
 
             btns = ctk.CTkFrame(dock, fg_color="transparent")
-            btns.pack(fill="x", padx=16, pady=(0, 14))
+            btns.pack(fill="x", padx=16, pady=(0, 12))
 
             self.play_btn = ctk.CTkButton(
                 btns,
@@ -987,6 +843,151 @@ def run_gui() -> None:
                 fg_color="#1f2937", hover_color="#334155", command=self._toggle_log_window
             ).pack(side="left", padx=(4, 0))
 
+            # ---------------- TWO-COLUMN CONTROL DECK ----------------
+            deck = ctk.CTkFrame(self, fg_color="transparent")
+            deck.pack(side="top", fill="both", expand=True, padx=18, pady=(12, 10))
+            deck.grid_columnconfigure(0, weight=1, uniform="col")
+            deck.grid_columnconfigure(1, weight=1, uniform="col")
+            deck.grid_rowconfigure(0, weight=1)
+
+            # LEFT CARD: Cuenta (No Premium + Premium Microsoft)
+            acc_card = ctk.CTkFrame(deck, fg_color="#162033", corner_radius=14, border_width=1, border_color="#24324b")
+            acc_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+
+            ctk.CTkLabel(
+                acc_card, text="Cuenta de Minecraft", font=ctk.CTkFont(size=14, weight="bold"), text_color="#f1f5f9"
+            ).pack(anchor="w", padx=16, pady=(10, 6))
+
+            self.auth_var = ctk.StringVar(
+                value="Premium (Microsoft)" if cfg.get("auth_mode") == "microsoft" else "No Premium"
+            )
+            self.auth_seg = ctk.CTkSegmentedButton(
+                acc_card,
+                values=["No Premium", "Premium (Microsoft)"],
+                variable=self.auth_var,
+                command=self._refresh_auth_panel,
+                height=34,
+                selected_color="#2563eb",
+                selected_hover_color="#1d4ed8",
+            )
+            self.auth_seg.pack(fill="x", padx=16, pady=(0, 8))
+
+            self.auth_container = ctk.CTkFrame(acc_card, fg_color="transparent")
+            self.auth_container.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+
+            # Offline widgets
+            self.offline_frame = ctk.CTkFrame(self.auth_container, fg_color="transparent")
+            ctk.CTkLabel(
+                self.offline_frame, text="Nickname (sin cuenta oficial):", font=ctk.CTkFont(size=12), text_color="#cbd5e1"
+            ).pack(anchor="w", pady=(2, 4))
+            self.user_entry = ctk.CTkEntry(
+                self.offline_frame, height=36, placeholder_text="Tu nombre en el juego",
+                fg_color="#0f172a", border_color="#334155", font=ctk.CTkFont(size=13)
+            )
+            self.user_entry.insert(0, str(cfg.get("username", "Jugador")))
+            self.user_entry.pack(fill="x", pady=(0, 6))
+            ctk.CTkLabel(
+                self.offline_frame,
+                text="Compatible con servidores no premium (online-mode=false).",
+                font=ctk.CTkFont(size=11),
+                text_color="#94a3b8",
+                wraplength=330,
+                justify="left",
+            ).pack(anchor="w")
+
+            # Microsoft widgets
+            self.ms_frame = ctk.CTkFrame(self.auth_container, fg_color="transparent")
+            self.ms_status_lbl = ctk.CTkLabel(
+                self.ms_frame, text="", font=ctk.CTkFont(size=12, weight="bold"), text_color="#e2e8f0", wraplength=330, justify="left"
+            )
+            self.ms_status_lbl.pack(anchor="w", pady=(2, 6))
+            self.ms_login_btn = ctk.CTkButton(
+                self.ms_frame,
+                text="Iniciar sesión con Microsoft",
+                height=36,
+                fg_color="#2563eb",
+                hover_color="#1d4ed8",
+                font=ctk.CTkFont(size=13, weight="bold"),
+                command=self._open_ms_login_dialog,
+            )
+            self.ms_logout_btn = ctk.CTkButton(
+                self.ms_frame,
+                text="Cerrar sesión",
+                height=32,
+                fg_color="#334155",
+                hover_color="#475569",
+                command=self._logout_ms,
+            )
+            self.ms_hint_lbl = ctk.CTkLabel(
+                self.ms_frame,
+                text="Usa tu cuenta oficial de Minecraft / Microsoft. Se guarda para que no tengas que volver a entrar.",
+                font=ctk.CTkFont(size=11),
+                text_color="#94a3b8",
+                wraplength=330,
+                justify="left",
+            )
+            self._refresh_auth_panel()
+
+            # RIGHT CARD: Edición y Rendimiento
+            opt_card = ctk.CTkFrame(deck, fg_color="#162033", corner_radius=14, border_width=1, border_color="#24324b")
+            opt_card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+
+            ctk.CTkLabel(
+                opt_card, text="Edición y Rendimiento", font=ctk.CTkFont(size=14, weight="bold"), text_color="#f1f5f9"
+            ).pack(anchor="w", padx=16, pady=(10, 6))
+
+            self.ed_var = ctk.StringVar(
+                value="COMPLETO" if str(cfg.get("edition", "lite")).lower() == "completo" else "LITE"
+            )
+            self.ed_seg = ctk.CTkSegmentedButton(
+                opt_card,
+                values=["LITE", "COMPLETO"],
+                variable=self.ed_var,
+                command=self._on_edition_changed,
+                height=34,
+                selected_color="#16a34a",
+                selected_hover_color="#15803d",
+            )
+            self.ed_seg.pack(fill="x", padx=16, pady=(0, 6))
+
+            self.ed_desc = ctk.CTkLabel(
+                opt_card, text="", font=ctk.CTkFont(size=11), text_color="#94a3b8", wraplength=330, justify="left"
+            )
+            self.ed_desc.pack(anchor="w", padx=16, pady=(0, 8))
+
+            ram_init = min(max_ram_slider, max(4, int(cfg.get("ram_gb", 6))))
+            self.ram_label = ctk.CTkLabel(
+                opt_card, text=f"RAM asignada: {ram_init} GB  (PC: {total_ram} GB)", font=ctk.CTkFont(size=12, weight="bold"), text_color="#e2e8f0"
+            )
+            self.ram_label.pack(anchor="w", padx=16, pady=(2, 2))
+            self.ram_slider = ctk.CTkSlider(
+                opt_card, from_=4, to=max_ram_slider, number_of_steps=max(1, max_ram_slider - 4),
+                command=self._on_ram_changed, button_color="#22c55e", progress_color="#16a34a"
+            )
+            self.ram_slider.set(ram_init)
+            self.ram_slider.pack(fill="x", padx=16, pady=(0, 8))
+
+            self.mp_var = ctk.BooleanVar(value=bool(cfg.get("open_multiplayer", True)))
+            ctk.CTkCheckBox(
+                opt_card,
+                text="Abrir directo en Lista de Servidores",
+                variable=self.mp_var,
+                font=ctk.CTkFont(size=12),
+                checkbox_width=20,
+                checkbox_height=20,
+                fg_color="#16a34a",
+                hover_color="#15803d",
+            ).pack(anchor="w", padx=16, pady=(2, 4))
+            ctk.CTkLabel(
+                opt_card,
+                text="Solo pega la IP del día en Multijugador → Conexión directa.",
+                font=ctk.CTkFont(size=11),
+                text_color="#94a3b8",
+                wraplength=330,
+                justify="left",
+            ).pack(anchor="w", padx=16, pady=(0, 10))
+            self._update_ed_desc()
+
             threading.Thread(target=self._load_catalog, daemon=True).start()
 
         # ---------------- UI helpers ----------------
@@ -996,15 +997,15 @@ def run_gui() -> None:
             if idx < 0 or idx >= len(self.banner_paths) or not self.banner_paths[idx].exists():
                 return
             self.active_banner_idx = idx
-            hero_pil = compose_hero_image(self.banner_paths[idx], 820, 232)
-            self._hero_ctk_img = ctk.CTkImage(hero_pil, size=(820, 232))
+            hero_pil = compose_hero_image(self.banner_paths[idx], 820, 192)
+            self._hero_ctk_img = ctk.CTkImage(hero_pil, size=(820, 192))
             self.hero_bg_lbl.configure(image=self._hero_ctk_img)
 
             self._thumb_ctk_imgs.clear()
             for i, btn in enumerate(self._thumb_btns):
                 if self.banner_paths[i].exists():
-                    th_pil = make_thumb_image(self.banner_paths[i], 72, 42, active=(i == idx))
-                    ti = ctk.CTkImage(th_pil, size=(72, 42))
+                    th_pil = make_thumb_image(self.banner_paths[i], 68, 40, active=(i == idx))
+                    ti = ctk.CTkImage(th_pil, size=(68, 40))
                     self._thumb_ctk_imgs.append(ti)
                     btn.configure(image=ti)
 

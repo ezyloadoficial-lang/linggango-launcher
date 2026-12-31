@@ -1,5 +1,5 @@
 """
-Linggango Launcher v1.4.0 — Open Source Multi-Modpack Launcher (Premium & No Premium)
+Linggango Launcher v1.4.1 — Open Source Multi-Modpack Launcher (Premium & No Premium)
 Powered by minecraft-launcher-lib + CustomTkinter + Pillow.
 Supports official Microsoft accounts AND offline/non-premium nicknames,
 isolated instances per modpack, LITE/COMPLETO switching, fast resumable downloads,
@@ -30,7 +30,7 @@ from typing import Any, Callable, Optional
 
 import requests
 
-LAUNCHER_VERSION = "1.4.0"
+LAUNCHER_VERSION = "1.4.1"
 DEFAULT_PACKS_URL = (
     "https://raw.githubusercontent.com/ezyloadoficial-lang/linggango-launcher/main/launcher/packs.json"
 )
@@ -998,15 +998,16 @@ def sync_instance_options(
     """Sync default language, fullscreen, and required COMPLETO/Spanish resource packs in options.txt."""
     opt_path = instance_dir / "options.txt"
     rp_dir = instance_dir / "resourcepacks"
-    rp_marker = instance_dir / ".rp_initialized_v1"
+    rp_marker = instance_dir / ".rp_initialized_v2"
     lang_marker = instance_dir / ".lang_initialized"
     game_lang = str(cfg.get("game_lang", "es_es")).strip().lower() or "es_es"
     fullscreen_val = "true" if bool(cfg.get("fullscreen", False)) else "false"
+    deprecated_rps = ["file/Linggango_Espanol_UI.zip"]
     auto_rps = [
         "file/Fluid & Foolish 1.0.2.zip",
         "file/FreshAnimations_v1.11.3_1.20+.zip",
         "file/HyperPunchy-v2.8.zip",
-        "file/Linggango_Espanol_UI.zip",
+        "file/Linggango_Espanol_Completo.zip",
     ]
     enable_rps = force_rp or (not rp_marker.exists())
     try:
@@ -1034,11 +1035,20 @@ def sync_instance_options(
                         arr = json.loads(ln.split(":", 1)[1].strip())
                     except Exception:
                         arr = ["vanilla", "mod_resources"]
+                    for old_item in deprecated_rps:
+                        if old_item in arr:
+                            arr = [x for x in arr if x != old_item]
+                            changed = True
                     for item in auto_rps:
                         zip_fn = item.replace("file/", "")
-                        if (rp_dir / zip_fn).exists() and item not in arr:
-                            arr.append(item)
-                            changed = True
+                        if (rp_dir / zip_fn).exists():
+                            if item == "file/Linggango_Espanol_Completo.zip":
+                                if not arr or arr[-1] != item:
+                                    arr = [x for x in arr if x != item] + [item]
+                                    changed = True
+                            elif item not in arr:
+                                arr.append(item)
+                                changed = True
                     new_lines.append("resourcePacks:" + json.dumps(arr, ensure_ascii=False))
                 else:
                     new_lines.append(ln)

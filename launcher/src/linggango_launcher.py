@@ -1,5 +1,5 @@
 """
-Linggango Launcher v1.3.0 — Open Source Multi-Modpack Launcher (Premium & No Premium)
+Linggango Launcher v1.4.0 — Open Source Multi-Modpack Launcher (Premium & No Premium)
 Powered by minecraft-launcher-lib + CustomTkinter + Pillow.
 Supports official Microsoft accounts AND offline/non-premium nicknames,
 isolated instances per modpack, LITE/COMPLETO switching, fast resumable downloads,
@@ -30,7 +30,7 @@ from typing import Any, Callable, Optional
 
 import requests
 
-LAUNCHER_VERSION = "1.3.0"
+LAUNCHER_VERSION = "1.4.0"
 DEFAULT_PACKS_URL = (
     "https://raw.githubusercontent.com/ezyloadoficial-lang/linggango-launcher/main/launcher/packs.json"
 )
@@ -126,10 +126,15 @@ def load_config() -> dict[str, Any]:
     defaults: dict[str, Any] = {
         "auth_mode": "offline",
         "username": "Jugador",
+        "saved_usernames": [],
         "selected_pack": "",
         "edition": "lite",
         "ram_gb": 6 if get_total_ram_gb() >= 12 else 4,
         "open_multiplayer": True,
+        "on_play": "minimize",
+        "fullscreen": False,
+        "game_lang": "es_es",
+        "extra_jvm_args": "",
         "banner_idx": 0,
         "packs_url": DEFAULT_PACKS_URL,
     }
@@ -983,42 +988,89 @@ def _is_loader_complete(version_id: str) -> bool:
     return True
 
 
-def ensure_default_spanish_lang(instance_dir: Path, log_cb: Callable[[str], None]) -> None:
-    """Set Minecraft default language to Spanish (es_es) once per instance."""
-    marker = instance_dir / ".lang_initialized"
-    if marker.exists():
-        return
+def sync_instance_options(
+    instance_dir: Path,
+    edition: str,
+    cfg: dict[str, Any],
+    log_cb: Callable[[str], None],
+    force_rp: bool = False,
+) -> None:
+    """Sync default language, fullscreen, and required COMPLETO/Spanish resource packs in options.txt."""
     opt_path = instance_dir / "options.txt"
+    rp_dir = instance_dir / "resourcepacks"
+    rp_marker = instance_dir / ".rp_initialized_v1"
+    lang_marker = instance_dir / ".lang_initialized"
+    game_lang = str(cfg.get("game_lang", "es_es")).strip().lower() or "es_es"
+    fullscreen_val = "true" if bool(cfg.get("fullscreen", False)) else "false"
+    auto_rps = [
+        "file/Fluid & Foolish 1.0.2.zip",
+        "file/FreshAnimations_v1.11.3_1.20+.zip",
+        "file/HyperPunchy-v2.8.zip",
+        "file/Linggango_Espanol_UI.zip",
+    ]
+    enable_rps = force_rp or (not rp_marker.exists())
     try:
-        if not opt_path.exists():
-            opt_path.write_text("lang:es_es\n", encoding="utf-8")
-            log_cb("Idioma configurado en Español (es_es).")
-        else:
-            lines = opt_path.read_text(encoding="utf-8", errors="replace").splitlines()
-            found = False
-            changed = False
-            new_lines = []
-            for ln in lines:
-                if ln.startswith("lang:"):
-                    found = True
-                    if ln.strip().lower() == "lang:en_us":
-                        new_lines.append("lang:es_es")
-                        changed = True
-                    else:
-                        new_lines.append(ln)
+        lines = opt_path.read_text(encoding="utf-8", errors="replace").splitlines() if opt_path.exists() else []
+        found_lang = found_fs = found_rp = False
+        new_lines: list[str] = []
+        changed = False
+        for ln in lines:
+            if ln.startswith("lang:"):
+                found_lang = True
+                target = f"lang:{game_lang}"
+                if ln.strip() != target:
+                    changed = True
+                new_lines.append(target)
+            elif ln.startswith("fullscreen:"):
+                found_fs = True
+                target = f"fullscreen:{fullscreen_val}"
+                if ln.strip() != target:
+                    changed = True
+                new_lines.append(target)
+            elif ln.startswith("resourcePacks:"):
+                found_rp = True
+                if enable_rps and rp_dir.exists():
+                    try:
+                        arr = json.loads(ln.split(":", 1)[1].strip())
+                    except Exception:
+                        arr = ["vanilla", "mod_resources"]
+                    for item in auto_rps:
+                        zip_fn = item.replace("file/", "")
+                        if (rp_dir / zip_fn).exists() and item not in arr:
+                            arr.append(item)
+                            changed = True
+                    new_lines.append("resourcePacks:" + json.dumps(arr, ensure_ascii=False))
                 else:
                     new_lines.append(ln)
-            if not found:
-                new_lines.append("lang:es_es")
-                changed = True
-            if changed:
-                tmp = opt_path.with_suffix(".tmp")
-                tmp.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-                os.replace(tmp, opt_path)
-                log_cb("Idioma actualizado a Español (es_es) por defecto.")
-        marker.write_text(time.strftime("%Y-%m-%dT%H:%M:%S"), encoding="utf-8")
+            else:
+                new_lines.append(ln)
+        if not found_lang:
+            new_lines.append(f"lang:{game_lang}")
+            changed = True
+        if not found_fs:
+            new_lines.append(f"fullscreen:{fullscreen_val}")
+            changed = True
+        if not found_rp and enable_rps and rp_dir.exists():
+            arr = ["vanilla", "mod_resources"] + [
+                i for i in auto_rps if (rp_dir / i.replace("file/", "")).exists()
+            ]
+            new_lines.append("resourcePacks:" + json.dumps(arr, ensure_ascii=False))
+            changed = True
+        if changed or not opt_path.exists():
+            tmp = opt_path.with_suffix(".tmp")
+            tmp.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+            os.replace(tmp, opt_path)
+            log_cb(f"Opciones sincronizadas (idioma={game_lang}, pantalla completa={fullscreen_val}).")
+        lang_marker.write_text(time.strftime("%Y-%m-%dT%H:%M:%S"), encoding="utf-8")
+        if enable_rps and rp_dir.exists():
+            rp_marker.write_text(time.strftime("%Y-%m-%dT%H:%M:%S"), encoding="utf-8")
     except Exception as e:
-        log_cb(f"AVISO configurando idioma español: {e}")
+        log_cb(f"AVISO sincronizando options.txt: {e}")
+
+
+def ensure_default_spanish_lang(instance_dir: Path, log_cb: Callable[[str], None]) -> None:
+    """Backward-compatible wrapper."""
+    sync_instance_options(instance_dir, "completo", {"game_lang": "es_es", "fullscreen": False}, log_cb)
 
 
 def seed_from_existing_minecraft(mc_ver: str, version_id: str, log_cb: Callable[[str], None]) -> None:
@@ -1415,20 +1467,32 @@ def run_gui() -> None:
             self.play_btn.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
             self.sync_btn = ctk.CTkButton(
-                btns, text="🔄 Sync Mods", height=46, width=130, corner_radius=10,
+                btns, text="🔄 Sync", height=46, width=88, corner_radius=10,
                 fg_color="#1f2937", hover_color="#334155", command=self._start_sync_only
             )
-            self.sync_btn.pack(side="left", padx=4)
+            self.sync_btn.pack(side="left", padx=3)
+
+            self.mods_btn = ctk.CTkButton(
+                btns, text="🧩 Mods", height=46, width=90, corner_radius=10,
+                fg_color="#1f2937", hover_color="#334155", command=self._open_optional_mods_dialog
+            )
+            self.mods_btn.pack(side="left", padx=3)
+
+            self.settings_btn = ctk.CTkButton(
+                btns, text="⚙ Ajustes", height=46, width=96, corner_radius=10,
+                fg_color="#1f2937", hover_color="#334155", command=self._open_settings_dialog
+            )
+            self.settings_btn.pack(side="left", padx=3)
 
             ctk.CTkButton(
-                btns, text="📁 Carpeta", height=46, width=110, corner_radius=10,
+                btns, text="📁", height=46, width=44, corner_radius=10,
                 fg_color="#1f2937", hover_color="#334155", command=self._open_instance_dir
-            ).pack(side="left", padx=4)
+            ).pack(side="left", padx=3)
 
             ctk.CTkButton(
-                btns, text="📋 Log", height=46, width=90, corner_radius=10,
+                btns, text="📋", height=46, width=44, corner_radius=10,
                 fg_color="#1f2937", hover_color="#334155", command=self._toggle_log_window
-            ).pack(side="left", padx=(4, 0))
+            ).pack(side="left", padx=(3, 0))
 
             # ---------------- TWO-COLUMN CONTROL DECK ----------------
             deck = ctk.CTkFrame(self, fg_color="transparent")
@@ -1467,11 +1531,23 @@ def run_gui() -> None:
             ctk.CTkLabel(
                 self.offline_frame, text="Nickname (sin cuenta oficial):", font=ctk.CTkFont(size=12), text_color="#cbd5e1"
             ).pack(anchor="w", pady=(2, 4))
-            self.user_entry = ctk.CTkEntry(
-                self.offline_frame, height=36, placeholder_text="Tu nombre en el juego",
-                fg_color="#0f172a", border_color="#334155", font=ctk.CTkFont(size=13)
+            saved_names = [str(n).strip() for n in (cfg.get("saved_usernames") or []) if str(n).strip()]
+            cur_name = str(cfg.get("username", "Jugador")).strip() or "Jugador"
+            if cur_name not in saved_names:
+                saved_names.insert(0, cur_name)
+            saved_names = saved_names[:6]
+            self.user_entry = ctk.CTkComboBox(
+                self.offline_frame,
+                values=saved_names,
+                height=36,
+                fg_color="#0f172a",
+                border_color="#334155",
+                button_color="#1f2937",
+                button_hover_color="#334155",
+                font=ctk.CTkFont(size=13),
+                command=lambda _v: self._persist_ui(),
             )
-            self.user_entry.insert(0, str(cfg.get("username", "Jugador")))
+            self.user_entry.set(cur_name)
             self.user_entry.bind("<KeyRelease>", lambda _e: self._schedule_persist())
             self.user_entry.bind("<FocusOut>", lambda _e: self._persist_ui())
             self.user_entry.pack(fill="x", pady=(0, 6))
@@ -1655,10 +1731,11 @@ def run_gui() -> None:
                 self.busy = False
                 self.play_btn.configure(state="disabled", text="🎮   JUGANDO...", fg_color="#334155", hover_color="#334155")
                 self.sync_btn.configure(state="disabled")
-                try:
-                    self.iconify()
-                except Exception:
-                    pass
+                if cfg.get("on_play", "minimize") == "minimize":
+                    try:
+                        self.iconify()
+                    except Exception:
+                        pass
             else:
                 self.busy = False
                 self.play_btn.configure(state="normal", text="▶   JUGAR", fg_color="#16a34a", hover_color="#15803d")
@@ -1670,19 +1747,292 @@ def run_gui() -> None:
                 except Exception:
                     pass
 
-        def _on_game_exited(self, exit_code: int, log_file: Path) -> None:
+        def _on_game_exited(self, exit_code: int, log_file: Path, launch_ts: float = 0.0) -> None:
             self._set_game_running(False)
             if exit_code == 0:
                 self._log("Minecraft se cerró correctamente.")
                 self._set_progress(1.0, "Juego cerrado. Listo para jugar.")
             else:
+                pack = self._current_pack()
+                inst = INSTANCES_DIR / (pack["id"] if pack else "")
                 tail = ""
                 try:
                     tail = "\n".join(log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-8:])
                 except Exception:
                     pass
                 self._log(f"Minecraft terminó con código {exit_code}.\n{tail}")
-                self._set_progress(0, f"Minecraft se cerró (código {exit_code}). Abre 📋 Log.")
+                self._set_progress(0, f"Minecraft se cerró (código {exit_code}).")
+                self._show_crash_dialog(exit_code, inst, log_file, launch_ts)
+
+        def _show_crash_dialog(self, exit_code: int, inst: Path, launch_log: Path, launch_ts: float) -> None:
+            import customtkinter as ctk
+            cr_dir = inst / "crash-reports"
+            report_file: Optional[Path] = None
+            if cr_dir.exists():
+                cands = sorted(cr_dir.glob("*.txt"), key=lambda p: p.stat().st_mtime, reverse=True)
+                if cands and (launch_ts <= 0 or cands[0].stat().st_mtime >= launch_ts - 5):
+                    report_file = cands[0]
+            if not report_file:
+                latest = inst / "logs" / "latest.log"
+                report_file = latest if latest.exists() else (launch_log if launch_log.exists() else None)
+            text = ""
+            title_src = report_file.name if report_file else "log"
+            if report_file and report_file.exists():
+                lines = report_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                text = "\n".join(lines[:90] if "crash-reports" in report_file.as_posix() else lines[-90:])
+            else:
+                text = f"El juego terminó con código {exit_code}."
+
+            dlg = ctk.CTkToplevel(self)
+            dlg.title(f"Reporte de cierre — código {exit_code}")
+            dlg.geometry("700x430")
+            dlg.configure(fg_color="#0b1120")
+            dlg.transient(self)
+            ctk.CTkLabel(
+                dlg,
+                text=f"Minecraft se cerró con error (código {exit_code}) · {title_src}",
+                font=ctk.CTkFont(size=14, weight="bold"),
+                text_color="#f87171",
+            ).pack(anchor="w", padx=16, pady=(14, 8))
+            tb = ctk.CTkTextbox(dlg, fg_color="#0f172a", text_color="#e2e8f0", font=ctk.CTkFont(family="Consolas", size=11))
+            tb.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+            tb.insert("end", text)
+            row = ctk.CTkFrame(dlg, fg_color="transparent")
+            row.pack(fill="x", padx=16, pady=(0, 14))
+
+            def _copy() -> None:
+                self.clipboard_clear()
+                self.clipboard_append(text)
+                copy_btn.configure(text="✓ Copiado")
+
+            def _open_cr() -> None:
+                target = cr_dir if cr_dir.exists() else (inst / "logs")
+                target.mkdir(parents=True, exist_ok=True)
+                os.startfile(str(target))
+
+            copy_btn = ctk.CTkButton(row, text="📋 Copiar reporte", fg_color="#2563eb", hover_color="#1d4ed8", command=_copy)
+            copy_btn.pack(side="left")
+            ctk.CTkButton(row, text="📂 Abrir crash-reports", fg_color="#334155", hover_color="#475569", command=_open_cr).pack(side="left", padx=8)
+            ctk.CTkButton(row, text="Cerrar", fg_color="#1f2937", hover_color="#334155", command=dlg.destroy).pack(side="right")
+
+        def _open_optional_mods_dialog(self) -> None:
+            import customtkinter as ctk
+            pack = self._current_pack()
+            if not pack:
+                return
+            inst = INSTANCES_DIR / pack["id"]
+            mods_dir = inst / "mods"
+            off_dir = inst / "optional-off" / "mods"
+            mods_dir.mkdir(parents=True, exist_ok=True)
+            off_dir.mkdir(parents=True, exist_ok=True)
+
+            opt_set = set(pack.get("completo_only_mods") or [])
+            items: dict[str, bool] = {}
+            for fn in sorted(opt_set):
+                if (mods_dir / fn).exists():
+                    items[fn] = True
+                elif (off_dir / fn).exists():
+                    items[fn] = False
+            for f in sorted(off_dir.glob("*.jar")):
+                items.setdefault(f.name, False)
+
+            dlg = ctk.CTkToplevel(self)
+            dlg.title("Mods opcionales — Linggango")
+            dlg.geometry("560x440")
+            dlg.configure(fg_color="#0b1120")
+            dlg.transient(self)
+            dlg.grab_set()
+            ctk.CTkLabel(
+                dlg, text="Mods opcionales visuales / extras", font=ctk.CTkFont(size=15, weight="bold"), text_color="#f1f5f9"
+            ).pack(anchor="w", padx=16, pady=(14, 4))
+            ctk.CTkLabel(
+                dlg, text="Activa o desactiva mods sin borrar tus mundos ni tus mods propios (se guardan en optional-off/).",
+                font=ctk.CTkFont(size=11), text_color="#94a3b8", wraplength=520, justify="left"
+            ).pack(anchor="w", padx=16, pady=(0, 8))
+
+            search_var = ctk.StringVar(value="")
+            search_entry = ctk.CTkEntry(dlg, placeholder_text="Buscar mod...", textvariable=search_var, height=34, fg_color="#0f172a")
+            search_entry.pack(fill="x", padx=16, pady=(0, 8))
+            scroll = ctk.CTkScrollableFrame(dlg, fg_color="#111827")
+            scroll.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+
+            def _toggle(fn: str, var: ctk.BooleanVar) -> None:
+                want_on = bool(var.get())
+                src = (off_dir / fn) if want_on else (mods_dir / fn)
+                dst = (mods_dir / fn) if want_on else (off_dir / fn)
+                if src.exists():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(src), str(dst))
+                    items[fn] = want_on
+                    self._log(f"Mod opcional {'activado' if want_on else 'desactivado'}: {fn}")
+
+            def _render(*_args: Any) -> None:
+                for w in scroll.winfo_children():
+                    w.destroy()
+                q = search_var.get().strip().lower()
+                shown = [(fn, on) for fn, on in sorted(items.items()) if not q or q in fn.lower()]
+                if not shown:
+                    ctk.CTkLabel(scroll, text="No hay mods opcionales instalados aún.", text_color="#94a3b8").pack(pady=16)
+                    return
+                for fn, on in shown:
+                    row = ctk.CTkFrame(scroll, fg_color="#162033", corner_radius=8)
+                    row.pack(fill="x", pady=3, padx=2)
+                    var = ctk.BooleanVar(value=on)
+                    lbl = fn[:-4] if fn.endswith(".jar") else fn
+                    sw = ctk.CTkSwitch(
+                        row, text=lbl, variable=var, progress_color="#16a34a",
+                        command=lambda f=fn, v=var: _toggle(f, v),
+                    )
+                    sw.pack(anchor="w", padx=12, pady=8)
+
+            search_var.trace_add("write", _render)
+            _render()
+            ctk.CTkButton(dlg, text="Cerrar", fg_color="#334155", hover_color="#475569", command=dlg.destroy).pack(anchor="e", padx=16, pady=(0, 12))
+
+        def _open_settings_dialog(self) -> None:
+            import customtkinter as ctk
+            dlg = ctk.CTkToplevel(self)
+            dlg.title("Ajustes y Reparación — Linggango")
+            dlg.geometry("500x450")
+            dlg.configure(fg_color="#0b1120")
+            dlg.transient(self)
+            dlg.grab_set()
+            ctk.CTkLabel(dlg, text="Ajustes del Launcher", font=ctk.CTkFont(size=16, weight="bold")).pack(anchor="w", padx=18, pady=(14, 10))
+
+            ctk.CTkLabel(dlg, text="Al pulsar JUGAR:", font=ctk.CTkFont(size=12, weight="bold"), text_color="#cbd5e1").pack(anchor="w", padx=18, pady=(0, 4))
+            on_play_var = ctk.StringVar(value="Minimizar" if cfg.get("on_play", "minimize") == "minimize" else "Mantener abierto")
+            on_play_seg = ctk.CTkSegmentedButton(dlg, values=["Minimizar", "Mantener abierto"], variable=on_play_var, height=32)
+            on_play_seg.pack(fill="x", padx=18, pady=(0, 10))
+
+            ctk.CTkLabel(dlg, text="Idioma del juego:", font=ctk.CTkFont(size=12, weight="bold"), text_color="#cbd5e1").pack(anchor="w", padx=18, pady=(0, 4))
+            lang_var = ctk.StringVar(value="Español (es_es)" if cfg.get("game_lang", "es_es") == "es_es" else "English (en_us)")
+            lang_seg = ctk.CTkSegmentedButton(dlg, values=["Español (es_es)", "English (en_us)"], variable=lang_var, height=32)
+            lang_seg.pack(fill="x", padx=18, pady=(0, 10))
+
+            fs_var = ctk.BooleanVar(value=bool(cfg.get("fullscreen", False)))
+            ctk.CTkCheckBox(dlg, text="Iniciar en pantalla completa", variable=fs_var, fg_color="#16a34a").pack(anchor="w", padx=18, pady=(2, 10))
+
+            ctk.CTkLabel(dlg, text="Argumentos JVM extra (opcional):", font=ctk.CTkFont(size=12, weight="bold"), text_color="#cbd5e1").pack(anchor="w", padx=18, pady=(0, 4))
+            jvm_entry = ctk.CTkEntry(dlg, placeholder_text="Ej: -Dsun.java2d.noddraw=true", height=34, fg_color="#0f172a")
+            jvm_entry.insert(0, str(cfg.get("extra_jvm_args", "")))
+            jvm_entry.pack(fill="x", padx=18, pady=(0, 14))
+
+            ctk.CTkLabel(dlg, text="Mantenimiento", font=ctk.CTkFont(size=12, weight="bold"), text_color="#94a3b8").pack(anchor="w", padx=18, pady=(0, 6))
+            maint = ctk.CTkFrame(dlg, fg_color="transparent")
+            maint.pack(fill="x", padx=18, pady=(0, 14))
+
+            def _repair() -> None:
+                dlg.destroy()
+                self._start_repair()
+
+            def _open_logs() -> None:
+                pack = self._current_pack()
+                target = INSTANCES_DIR / (pack["id"] if pack else "") / "logs"
+                target.mkdir(parents=True, exist_ok=True)
+                os.startfile(str(target))
+
+            def _reset() -> None:
+                cfg["on_play"] = "minimize"
+                cfg["fullscreen"] = False
+                cfg["game_lang"] = "es_es"
+                cfg["extra_jvm_args"] = ""
+                save_config(cfg)
+                self._log("Ajustes del launcher restablecidos (cuentas y mundos intactos).")
+                dlg.destroy()
+
+            ctk.CTkButton(maint, text="🔧 Reparar instalación", fg_color="#b45309", hover_color="#92400e", command=_repair).pack(side="left", fill="x", expand=True, padx=(0, 6))
+            ctk.CTkButton(maint, text="📂 Abrir logs", fg_color="#334155", hover_color="#475569", width=110, command=_open_logs).pack(side="left", padx=4)
+            ctk.CTkButton(maint, text="Restablecer", fg_color="#1f2937", hover_color="#334155", width=100, command=_reset).pack(side="left", padx=(4, 0))
+
+            def _save_close() -> None:
+                cfg["on_play"] = "minimize" if on_play_var.get() == "Minimizar" else "keep-open"
+                cfg["game_lang"] = "es_es" if "es_es" in lang_var.get() else "en_us"
+                cfg["fullscreen"] = bool(fs_var.get())
+                cfg["extra_jvm_args"] = jvm_entry.get().strip()
+                save_config(cfg)
+                pack = self._current_pack()
+                if pack:
+                    inst = INSTANCES_DIR / pack["id"]
+                    if inst.exists():
+                        sync_instance_options(inst, self._current_edition(), cfg, self._log)
+                dlg.destroy()
+
+            b_row = ctk.CTkFrame(dlg, fg_color="transparent")
+            b_row.pack(fill="x", padx=18, pady=(6, 14))
+            ctk.CTkButton(b_row, text="Cancelar", fg_color="#1f2937", hover_color="#334155", command=dlg.destroy).pack(side="left")
+            ctk.CTkButton(b_row, text="Guardar", fg_color="#16a34a", hover_color="#15803d", font=ctk.CTkFont(weight="bold"), command=_save_close).pack(side="right")
+
+        def _start_repair(self) -> None:
+            if self.busy or self.game_running:
+                return
+            pack = self._current_pack()
+            if not pack:
+                return
+            self._set_busy(True)
+            threading.Thread(target=self._run_repair, args=(pack,), daemon=True).start()
+
+        def _run_repair(self, pack: dict[str, Any]) -> None:
+            try:
+                inst = INSTANCES_DIR / pack["id"]
+                inst.mkdir(parents=True, exist_ok=True)
+                downloads = BASE_DIR / "downloads"
+                if downloads.exists():
+                    for pf in list(downloads.glob("*.part")) + list(downloads.glob("*.part.json")):
+                        pf.unlink(missing_ok=True)
+                self._set_progress(0.15, "Reparando Java y runtime...")
+                java_gui = ensure_java(int(pack["java_major"]), self._set_progress)
+                ensure_loader_installed(pack, java_gui, self._set_progress, self._log)
+                self._set_progress(0.65, "Re-verificando parches y mods...")
+                apply_patch_updates(pack, inst, self._set_progress, self._log)
+                delta_url = str(pack.get("delta_manifest_url") or self.packs_data.get("delta_manifest_url", "")).strip()
+                if delta_url:
+                    sync_delta_mods(delta_url, inst, self._current_edition(), self._set_progress, self._log)
+                sync_instance_options(inst, self._current_edition(), cfg, self._log, force_rp=True)
+                self._log("Reparación completada (mundos y mods propios intactos).")
+                self._set_progress(1.0, "Instalación reparada y verificada.")
+            except Exception as e:
+                self._log(f"ERROR reparando: {e}")
+                self._set_progress(0, f"Error reparando: {e}")
+            finally:
+                self._set_busy(False)
+
+        def _start_self_update(self, url: str, new_ver: str) -> None:
+            if not getattr(sys, "frozen", False):
+                webbrowser.open(url)
+                return
+            if self.busy or self.game_running:
+                return
+            self._set_busy(True)
+            threading.Thread(target=self._run_self_update, args=(url, new_ver), daemon=True).start()
+
+        def _run_self_update(self, url: str, new_ver: str) -> None:
+            try:
+                dl_dir = BASE_DIR / "downloads"
+                dl_dir.mkdir(parents=True, exist_ok=True)
+                new_exe = dl_dir / f"Linggango_v{new_ver}.exe"
+                self._log(f"Descargando actualización del launcher v{new_ver}...")
+                download_stream(url, new_exe, self._set_progress, label=f"Launcher v{new_ver}")
+                if new_exe.stat().st_size < 5 * 1024 * 1024 or new_exe.read_bytes()[:2] != b"MZ":
+                    new_exe.unlink(missing_ok=True)
+                    raise RuntimeError("El archivo descargado no es un ejecutable válido.")
+                cur_exe = Path(sys.executable).resolve()
+                bat = Path(os.environ.get("TEMP", str(dl_dir))) / "linggango_update.bat"
+                bat_txt = (
+                    "@echo off\n"
+                    "ping 127.0.0.1 -n 3 > nul\n"
+                    f'copy /y "{new_exe}" "{cur_exe}" > nul\n'
+                    f'start "" "{cur_exe}"\n'
+                    f'del /f /q "{new_exe}" > nul 2>&1\n'
+                    'del "%~f0" > nul 2>&1\n'
+                )
+                bat.write_text(bat_txt, encoding="utf-8")
+                self._log(f"Reiniciando en Linggango v{new_ver}...")
+                subprocess.Popen(["cmd", "/c", str(bat)], creationflags=0x08000000)
+                self.after(200, self.destroy)
+            except Exception as e:
+                self._log(f"ERROR actualizando launcher: {e}")
+                self._set_progress(0, f"Error actualizando: {e}")
+                self._set_busy(False)
 
         def _is_ms_mode(self) -> bool:
             return "Microsoft" in self.auth_var.get()
@@ -1858,6 +2208,8 @@ def run_gui() -> None:
             typed_name = self.user_entry.get().strip()
             if typed_name:
                 cfg["username"] = typed_name
+                hist = [str(n).strip() for n in (cfg.get("saved_usernames") or []) if str(n).strip() and str(n).strip() != typed_name]
+                cfg["saved_usernames"] = ([typed_name] + hist)[:6]
             cfg["edition"] = self._current_edition()
             cfg["ram_gb"] = int(round(self.ram_slider.get()))
             cfg["open_multiplayer"] = bool(self.mp_var.get())
@@ -1909,7 +2261,7 @@ def run_gui() -> None:
                     self.ver_lbl.configure(
                         text=f"⬇ Actualizar v{lv}", text_color="#fbbf24", cursor="hand2"
                     )
-                    self.ver_lbl.bind("<Button-1>", lambda _e, u=dl_update_url: webbrowser.open(u))
+                    self.ver_lbl.bind("<Button-1>", lambda _e, u=dl_update_url, v=lv: self._start_self_update(u, v))
                 self._set_progress(1.0, "Listo para jugar.")
                 self._log(f"Catálogo listo ({len(names)} modpack(s)).")
             self.after(0, _apply)
@@ -2062,8 +2414,8 @@ def run_gui() -> None:
                     if a or r:
                         self._log(f"Mods extra sincronizados: +{a}, -{r}")
 
-                # 5. Spanish default language, optional servers.dat + direct Multiplayer screen
-                ensure_default_spanish_lang(inst, self._log)
+                # 5. Spanish/fullscreen/COMPLETO resourcepacks, optional servers.dat + direct Multiplayer screen
+                sync_instance_options(inst, edition, cfg, self._log)
                 srv_info = pack.get("server", {})
                 sync_optional_server_entry(inst, srv_info.get("name", pack["name"]), srv_info.get("ip", ""))
                 set_auto_multiplayer_layout(inst, bool(self.mp_var.get()))
@@ -2083,6 +2435,9 @@ def run_gui() -> None:
                     "-XX:InitiatingHeapOccupancyPercent=15", "-XX:G1MixedGCLiveThresholdPercent=90",
                     "-XX:SurvivorRatio=32",
                 ]
+                extra_jvm = str(cfg.get("extra_jvm_args", "")).strip()
+                if extra_jvm:
+                    jvm_args.extend(extra_jvm.split())
                 options = {
                     **auth_opts,
                     "executablePath": str(java_gui),
@@ -2096,6 +2451,7 @@ def run_gui() -> None:
                 log_file.parent.mkdir(parents=True, exist_ok=True)
                 self._log(f"Iniciando {pack['name']} ({edition.upper()}, {ram_gb} GB) como '{auth_opts['username']}'...")
                 self._set_progress(1.0, "¡Abriendo Minecraft!")
+                launch_ts = time.time()
                 lf = open(log_file, "w", encoding="utf-8", errors="replace")
                 proc = subprocess.Popen(
                     cmd,
@@ -2108,13 +2464,7 @@ def run_gui() -> None:
                 rc = proc.poll()
                 if rc is not None and rc != 0:
                     lf.close()
-                    tail = ""
-                    try:
-                        tail = "\n".join(log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-8:])
-                    except Exception:
-                        pass
-                    self._log(f"ERROR: Minecraft se cerró al iniciar (código {rc}).\n{tail}")
-                    self._set_progress(0, f"Minecraft se cerró (código {rc}). Abre 📋 Log.")
+                    self.after(0, lambda: self._on_game_exited(rc, log_file, launch_ts))
                 elif rc is None:
                     self.game_proc = proc
                     self.game_running = True
@@ -2128,7 +2478,7 @@ def run_gui() -> None:
                         except Exception:
                             pass
                         self.game_proc = None
-                        self.after(0, lambda: self._on_game_exited(exit_code, log_file))
+                        self.after(0, lambda: self._on_game_exited(exit_code, log_file, launch_ts))
 
                     threading.Thread(target=_watch_game, daemon=True).start()
                 else:

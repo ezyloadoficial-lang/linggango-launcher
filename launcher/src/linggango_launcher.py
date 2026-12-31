@@ -1,16 +1,20 @@
 """
-Linggango Launcher v1.1.2 — Open Source Multi-Modpack Launcher (Premium & No Premium)
+Linggango Launcher v1.2.0 — Open Source Multi-Modpack Launcher (Premium & No Premium)
 Powered by minecraft-launcher-lib + CustomTkinter + Pillow.
 Supports official Microsoft accounts AND offline/non-premium nicknames,
-isolated instances per modpack, LITE/COMPLETO switching, and live delta mod sync.
+isolated instances per modpack, LITE/COMPLETO switching, fast resumable downloads,
+and incremental-only patch & delta mod updates.
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import ctypes
+import fnmatch
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -24,7 +28,9 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-LAUNCHER_VERSION = "1.1.2"
+import requests
+
+LAUNCHER_VERSION = "1.2.0"
 DEFAULT_PACKS_URL = (
     "https://raw.githubusercontent.com/ezyloadoficial-lang/linggango-launcher/main/launcher/packs.json"
 )
@@ -161,7 +167,80 @@ def load_ms_account() -> Optional[dict[str, Any]]:
 
 def save_ms_account(data: dict[str, Any]) -> None:
     BASE_DIR.mkdir(parents=True, exist_ok=True)
-    MS_ACCOUNT_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp = MS_ACCOUNT_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, MS_ACCOUNT_PATH)
+
+
+def _parse_ver(ver: str) -> tuple[int, ...]:
+    nums = re.findall(r"\d+", str(ver or ""))
+    return tuple(int(n) for n in nums[:4]) if nums else (0,)
+
+
+def _format_eta(seconds: float) -> str:
+    if seconds <= 0 or seconds > 86400:
+        return ""
+    s = int(seconds)
+    if s >= 3600:
+        return f" · ~{s // 3600}h {(s % 3600) // 60}m"
+    if s >= 60:
+        return f" · ~{s // 60}m {s % 60:02d}s"
+    return f" · ~{s}s"
+
+
+def _safe_subdir(instance_dir: Path, raw_rel: str) -> Path:
+    rel = (raw_rel or "mods").replace("\\", "/").strip().strip("/")
+    if not rel or rel.startswith("/") or ".." in rel.split("/"):
+        rel = "mods"
+    target = (instance_dir / rel).resolve()
+    root = instance_dir.resolve()
+    if not target.is_relative_to(root):
+        return (instance_dir / "mods").resolve()
+    return target
+
+
+def load_instance_meta(instance_dir: Path) -> dict[str, Any]:
+    meta_path = instance_dir / ".installed_meta.json"
+    if meta_path.exists():
+        try:
+            d = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(d, dict):
+                return d
+        except Exception:
+            pass
+    return {"applied_patches": []}
+
+
+def save_instance_meta(instance_dir: Path, meta: dict[str, Any]) -> None:
+    instance_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = instance_dir / ".installed_meta.json"
+    tmp = meta_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, meta_path)
+
+
+def is_base_installed(instance_dir: Path, pack: dict[str, Any]) -> bool:
+    base_ver = str(pack.get("base_version") or pack["version"])
+    meta = load_instance_meta(instance_dir)
+    if str(meta.get("base_version", "")) == base_ver and (instance_dir / "mods").exists():
+        return True
+    legacy = instance_dir / f".base_installed_{base_ver}"
+    if legacy.exists() and (instance_dir / "mods").exists():
+        return True
+    legacy_v = instance_dir / f".base_installed_{pack['version']}"
+    if legacy_v.exists() and (instance_dir / "mods").exists():
+        return True
+    # Auto-adopt pre-seeded instances that already have >=20 mod jars
+    mods_dir = instance_dir / "mods"
+    if mods_dir.exists() and len(list(mods_dir.glob("*.jar"))) >= 20:
+        meta["pack_id"] = pack["id"]
+        meta["base_version"] = base_ver
+        meta.setdefault("installed_version", pack["version"])
+        meta.setdefault("applied_patches", [])
+        save_instance_meta(instance_dir, meta)
+        legacy.write_text(time.strftime("%Y-%m-%dT%H:%M:%S"), encoding="utf-8")
+        return True
+    return False
 
 
 def clear_ms_account() -> None:
@@ -319,9 +398,113 @@ element {
 # ---------------------------------------------------------------------------
 
 def fetch_json(url: str, timeout: int = 12) -> dict[str, Any]:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read().decode("utf-8"))
+    r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=timeout)
+    r.raise_for_status()
+    return r.json()
+
+
+def _resolve_download_target(url: str, timeout: int = 20) -> tuple[str, int, bool]:
+    """Resolve redirects once to avoid hammering GitHub/CDN redirectors on every chunk."""
+    try:
+        with requests.head(
+            url, headers={"User-Agent": USER_AGENT}, allow_redirects=True, timeout=timeout
+        ) as r:
+            r.raise_for_status()
+            total = int(r.headers.get("Content-Length") or 0)
+            accept_ranges = r.headers.get("Accept-Ranges", "").lower() == "bytes"
+            return r.url, total, accept_ranges
+    except Exception:
+        # Fallback: GET with Range: bytes=0-0 to probe redirects & range support
+        try:
+            with requests.get(
+                url,
+                headers={"User-Agent": USER_AGENT, "Range": "bytes=0-0"},
+                allow_redirects=True,
+                stream=True,
+                timeout=timeout,
+            ) as r:
+                cr = r.headers.get("Content-Range", "")
+                if r.status_code == 206 and "/" in cr:
+                    total_s = cr.rsplit("/", 1)[-1].strip()
+                    total = int(total_s) if total_s.isdigit() else 0
+                    return r.url, total, True
+                total = int(r.headers.get("Content-Length") or 0)
+                accept_ranges = r.headers.get("Accept-Ranges", "").lower() == "bytes"
+                return r.url, total, accept_ranges
+        except Exception:
+            return url, 0, False
+
+
+def _download_single_stream(
+    url: str,
+    tmp: Path,
+    dest: Path,
+    state_file: Path,
+    total_hint: int,
+    accept_ranges: bool,
+    progress_cb: Optional[Callable[[float, str], None]],
+    label: str,
+) -> None:
+    session = requests.Session()
+    session.headers.update({"User-Agent": USER_AGENT})
+    chunk_size = 512 * 1024
+    max_retries = 4
+    t_start = time.time()
+    bytes_this_run = 0
+    t_last = 0.0
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            existing = tmp.stat().st_size if tmp.exists() else 0
+            headers: dict[str, str] = {}
+            mode = "wb"
+            if existing > 0 and accept_ranges:
+                headers["Range"] = f"bytes={existing}-"
+                mode = "ab"
+            with session.get(url, headers=headers, stream=True, timeout=(15, 45)) as r:
+                if r.status_code == 416 and total_hint > 0 and existing == total_hint:
+                    return
+                if mode == "ab" and r.status_code != 206:
+                    # Server ignored Range; restart cleanly
+                    existing = 0
+                    mode = "wb"
+                r.raise_for_status()
+                total = total_hint
+                if r.status_code == 206 and "/" in r.headers.get("Content-Range", ""):
+                    ts = r.headers["Content-Range"].rsplit("/", 1)[-1].strip()
+                    if ts.isdigit():
+                        total = int(ts)
+                elif not total:
+                    cl = int(r.headers.get("Content-Length") or 0)
+                    total = cl + (existing if mode == "ab" else 0)
+                done = existing
+                with open(tmp, mode) as out:
+                    for chunk in r.iter_content(chunk_size=chunk_size):
+                        if not chunk:
+                            continue
+                        out.write(chunk)
+                        n = len(chunk)
+                        done += n
+                        bytes_this_run += n
+                        now = time.time()
+                        if progress_cb and (now - t_last > 0.12 or (total and done >= total)):
+                            t_last = now
+                            elapsed = max(0.05, now - t_start)
+                            spd = (bytes_this_run / (1024 * 1024)) / elapsed
+                            if total > 0:
+                                eta = _format_eta((total - done) / max(1.0, bytes_this_run / elapsed))
+                                progress_cb(
+                                    min(1.0, done / total),
+                                    f"{label}: {done/(1024*1024):.1f}/{total/(1024*1024):.1f} MB ({spd:.1f} MB/s{eta})",
+                                )
+                            else:
+                                progress_cb(0.5, f"{label}: {done/(1024*1024):.1f} MB ({spd:.1f} MB/s)")
+            state_file.unlink(missing_ok=True)
+            return
+        except Exception as e:
+            if attempt >= max_retries:
+                raise RuntimeError(f"Error descargando {dest.name}: {e}") from e
+            time.sleep(1.5 * attempt)
 
 
 def download_stream(
@@ -330,32 +513,149 @@ def download_stream(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     label: str = "Descargando",
     expected_sha256: str = "",
+    workers: int = 4,
 ) -> None:
+    """Fast 4-connection resumable downloader with live MB/s + ETA and SHA-256 check."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as out:
-        total = int(r.headers.get("Content-Length") or 0)
-        done = 0
-        t_last = 0.0
-        while True:
-            chunk = r.read(1024 * 128)
-            if not chunk:
-                break
-            out.write(chunk)
-            done += len(chunk)
-            now = time.time()
-            if progress_cb and (now - t_last > 0.12 or done == total):
-                t_last = now
-                if total > 0:
-                    progress_cb(min(1.0, done / total), f"{label}: {done/(1024*1024):.1f} / {total/(1024*1024):.1f} MB")
-                else:
-                    progress_cb(0.5, f"{label}: {done/(1024*1024):.1f} MB")
+    state_file = dest.with_suffix(dest.suffix + ".part.json")
+
+    final_url, total_size, accept_ranges = _resolve_download_target(url)
+    use_parallel = accept_ranges and total_size >= 8 * 1024 * 1024 and workers > 1
+
+    if not use_parallel:
+        _download_single_stream(final_url, tmp, dest, state_file, total_size, accept_ranges, progress_cb, label)
+    else:
+        # Load or initialize resumable range table
+        ranges: list[list[int]] = []
+        if tmp.exists() and state_file.exists():
+            try:
+                st = json.loads(state_file.read_text(encoding="utf-8"))
+                if (
+                    st.get("url") == url
+                    and int(st.get("total", -1)) == total_size
+                    and isinstance(st.get("ranges"), list)
+                    and len(st["ranges"]) == workers
+                ):
+                    ranges = [[int(a), int(b), int(c)] for a, b, c in st["ranges"]]
+            except Exception:
+                ranges = []
+
+        if not ranges:
+            part_sz = total_size // workers
+            ranges = []
+            for i in range(workers):
+                start = i * part_sz
+                end = (total_size - 1) if i == workers - 1 else ((i + 1) * part_sz - 1)
+                ranges.append([start, end, start])
+            with open(tmp, "wb") as f:
+                f.truncate(total_size)
+            state_file.write_text(
+                json.dumps({"url": url, "total": total_size, "ranges": ranges}),
+                encoding="utf-8",
+            )
+
+        lock = threading.Lock()
+        url_holder = {"url": final_url}
+        done_total = sum(cur - start for start, _end, cur in ranges)
+        bytes_this_run = 0
+        t_start = time.time()
+        t_last = {"val": 0.0}
+        state_saved = {"val": time.time()}
+        chunk_size = 512 * 1024
+
+        def _save_state() -> None:
+            try:
+                st_tmp = state_file.with_suffix(".json.tmp")
+                st_tmp.write_text(
+                    json.dumps({"url": url, "total": total_size, "ranges": ranges}),
+                    encoding="utf-8",
+                )
+                os.replace(st_tmp, state_file)
+            except OSError:
+                pass
+
+        def _worker(idx: int) -> None:
+            nonlocal done_total, bytes_this_run
+            session = requests.Session()
+            session.headers.update({"User-Agent": USER_AGENT})
+            max_retries = 4
+            for attempt in range(1, max_retries + 1):
+                with lock:
+                    _start, end, cur = ranges[idx]
+                    active_url = url_holder["url"]
+                if cur > end:
+                    return
+                try:
+                    with session.get(
+                        active_url,
+                        headers={"Range": f"bytes={cur}-{end}"},
+                        stream=True,
+                        timeout=(15, 45),
+                    ) as r:
+                        if r.status_code in (403, 410):
+                            new_u, _, _ = _resolve_download_target(url)
+                            with lock:
+                                url_holder["url"] = new_u
+                            raise RuntimeError(f"URL firmada expirada ({r.status_code}), reintentando...")
+                        if r.status_code != 206:
+                            raise RuntimeError(f"El servidor respondió HTTP {r.status_code} (esperaba 206)")
+                        with open(tmp, "r+b") as out:
+                            out.seek(cur)
+                            for chunk in r.iter_content(chunk_size=chunk_size):
+                                if not chunk:
+                                    continue
+                                remain = end - cur + 1
+                                if len(chunk) > remain:
+                                    chunk = chunk[:remain]
+                                out.write(chunk)
+                                n = len(chunk)
+                                cur += n
+                                with lock:
+                                    ranges[idx][2] = cur
+                                    done_total += n
+                                    bytes_this_run += n
+                                    now = time.time()
+                                    if now - state_saved["val"] > 1.5:
+                                        state_saved["val"] = now
+                                        _save_state()
+                                    if progress_cb and (now - t_last["val"] > 0.12 or done_total >= total_size):
+                                        t_last["val"] = now
+                                        elapsed = max(0.05, now - t_start)
+                                        spd = (bytes_this_run / (1024 * 1024)) / elapsed
+                                        eta = _format_eta(
+                                            (total_size - done_total) / max(1.0, bytes_this_run / elapsed)
+                                        )
+                                        progress_cb(
+                                            min(1.0, done_total / total_size),
+                                            f"{label}: {done_total/(1024*1024):.1f}/{total_size/(1024*1024):.1f} MB ({spd:.1f} MB/s{eta})",
+                                        )
+                                if cur > end:
+                                    break
+                    with lock:
+                        _save_state()
+                    return
+                except Exception:
+                    if attempt >= max_retries:
+                        with lock:
+                            _save_state()
+                        raise
+                    time.sleep(1.5 * attempt)
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            futs = [ex.submit(_worker, i) for i in range(workers)]
+            for fut in as_completed(futs):
+                fut.result()
+
     if expected_sha256:
+        if progress_cb:
+            progress_cb(0.99, f"Verificando integridad de {dest.name}...")
         actual = sha256_file(tmp)
         if actual.lower() != expected_sha256.lower():
             tmp.unlink(missing_ok=True)
+            state_file.unlink(missing_ok=True)
             raise RuntimeError(f"Checksum SHA-256 inválido para {dest.name}")
+    state_file.unlink(missing_ok=True)
     os.replace(tmp, dest)
 
 
@@ -366,32 +666,42 @@ def extract_zip_smart(
     label: str = "Extrayendo",
 ) -> None:
     dest_dir.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(zip_path, "r") as z:
-        members = z.infolist()
-        top_names = {
-            info.filename.replace("\\", "/").split("/", 1)[0]
-            for info in members
-            if info.filename and not info.filename.startswith("__MACOSX")
-        }
-        strip_prefix = ""
-        if len(top_names) == 1:
-            cand = next(iter(top_names))
-            if cand not in {"mods", "config", "defaultconfigs", "kubejs", "resourcepacks", "shaderpacks", "scripts"}:
-                strip_prefix = cand + "/"
-        total = max(1, len(members))
-        for i, info in enumerate(members, 1):
-            norm = info.filename.replace("\\", "/")
-            if not norm or norm.endswith("/"):
-                continue
-            rel = norm[len(strip_prefix):] if (strip_prefix and norm.startswith(strip_prefix)) else norm
-            if not rel or ".." in rel.split("/"):
-                continue
-            target = dest_dir / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with z.open(info, "r") as src, open(target, "wb") as dst:
-                shutil.copyfileobj(src, dst, length=1024 * 128)
-            if progress_cb and (i % 80 == 0 or i == total):
-                progress_cb(i / total, f"{label}: {i}/{total} archivos")
+    dest_root = dest_dir.resolve()
+    try:
+        with zipfile.ZipFile(zip_path, "r") as z:
+            members = z.infolist()
+            top_names = {
+                info.filename.replace("\\", "/").split("/", 1)[0]
+                for info in members
+                if info.filename and not info.filename.startswith("__MACOSX")
+            }
+            strip_prefix = ""
+            if len(top_names) == 1:
+                cand = next(iter(top_names))
+                if cand not in {"mods", "config", "defaultconfigs", "kubejs", "resourcepacks", "shaderpacks", "scripts"}:
+                    strip_prefix = cand + "/"
+            total = max(1, len(members))
+            for i, info in enumerate(members, 1):
+                norm = info.filename.replace("\\", "/")
+                if not norm or norm.endswith("/"):
+                    continue
+                rel = norm[len(strip_prefix):] if (strip_prefix and norm.startswith(strip_prefix)) else norm
+                if not rel or ".." in rel.split("/"):
+                    continue
+                target = (dest_dir / rel).resolve()
+                if not target.is_relative_to(dest_root):
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with z.open(info, "r") as src, open(target, "wb") as dst:
+                    shutil.copyfileobj(src, dst, length=1024 * 128)
+                if progress_cb and (i % 80 == 0 or i == total):
+                    progress_cb(i / total, f"{label}: {i}/{total} archivos")
+    except zipfile.BadZipFile as e:
+        raise RuntimeError(f"El archivo {zip_path.name} está dañado o incompleto. Intenta descargarlo de nuevo.") from e
+
+
+def _dir_matches_java_major(name: str, java_major: int) -> bool:
+    return bool(re.search(rf"(?:^|[^0-9]){java_major}(?:[^0-9]|$)", name))
 
 
 def find_java_major(java_major: int = 17) -> Optional[Path]:
@@ -408,7 +718,7 @@ def find_java_major(java_major: int = 17) -> Optional[Path]:
     ):
         if root.exists():
             for d in root.iterdir():
-                if d.is_dir() and str(java_major) in d.name:
+                if d.is_dir() and _dir_matches_java_major(d.name, java_major):
                     jw = d / "bin" / "javaw.exe"
                     if jw.exists():
                         candidates.append(jw)
@@ -440,6 +750,62 @@ def ensure_java(java_major: int, progress_cb: Optional[Callable[[float, str], No
     return found
 
 
+def apply_patch_updates(
+    pack: dict[str, Any],
+    instance_dir: Path,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> int:
+    """Apply only incremental patch zips that haven't been applied yet."""
+    patches = pack.get("patch_updates") or []
+    if not patches:
+        return 0
+    meta = load_instance_meta(instance_dir)
+    applied: list[str] = list(meta.get("applied_patches") or [])
+    downloads = BASE_DIR / "downloads"
+    downloads.mkdir(parents=True, exist_ok=True)
+    count = 0
+    inst_root = instance_dir.resolve()
+    for patch in patches:
+        pver = str(patch.get("version", "")).strip()
+        if not pver or pver in applied:
+            continue
+        if log_cb:
+            log_cb(f"Aplicando parche incremental v{pver}...")
+        for rm_rel in patch.get("remove_files") or []:
+            rm_norm = str(rm_rel).replace("\\", "/").strip().lstrip("/")
+            if not rm_norm or ".." in rm_norm.split("/"):
+                continue
+            target = (instance_dir / rm_norm).resolve()
+            if target.is_relative_to(inst_root) and target.is_file():
+                try:
+                    target.unlink()
+                    if log_cb:
+                        log_cb(f"  [-] Eliminado (parche): {rm_norm}")
+                except OSError:
+                    pass
+        purl = str(patch.get("url", "")).strip()
+        if purl:
+            pzip = downloads / f"{pack['id']}-patch-{pver}.zip"
+            download_stream(
+                purl,
+                pzip,
+                progress_cb=progress_cb,
+                label=f"Parche v{pver}",
+                expected_sha256=str(patch.get("sha256", "")),
+            )
+            extract_zip_smart(pzip, instance_dir, progress_cb=progress_cb, label=f"Extrayendo parche v{pver}")
+            pzip.unlink(missing_ok=True)
+        applied.append(pver)
+        meta["applied_patches"] = applied
+        meta["installed_version"] = pver
+        save_instance_meta(instance_dir, meta)
+        count += 1
+        if log_cb:
+            log_cb(f"Parche v{pver} aplicado (sin re-descargar el pack completo).")
+    return count
+
+
 def sync_delta_mods(
     delta_url: str,
     instance_dir: Path,
@@ -447,6 +813,7 @@ def sync_delta_mods(
     progress_cb: Optional[Callable[[float, str], None]] = None,
     log_cb: Optional[Callable[[str], None]] = None,
 ) -> tuple[int, int]:
+    """Incremental-only sync: downloads only missing/updated entries in parallel."""
     mods_dir = instance_dir / "mods"
     mods_dir.mkdir(parents=True, exist_ok=True)
     state_path = instance_dir / ".delta_managed.json"
@@ -462,38 +829,87 @@ def sync_delta_mods(
         if log_cb:
             log_cb(f"AVISO: No se pudo consultar delta_mods.json ({e}).")
         return 0, 0
-    added = removed = 0
+
+    removed = 0
     new_managed: list[str] = []
+    to_download: list[tuple[str, str, Path, str]] = []
     ed = edition.lower()
+
     for entry in data.get("mods", []):
         fname = str(entry.get("filename", "")).strip()
         if not fname:
             continue
+        sub_dir = _safe_subdir(instance_dir, str(entry.get("path", "mods")))
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        rel_key = f"{sub_dir.relative_to(instance_dir.resolve()).as_posix()}/{fname}" if sub_dir != mods_dir.resolve() else fname
         action = str(entry.get("action", "add")).lower()
         targets = [str(t).lower() for t in entry.get("targets", [])]
-        dest = mods_dir / fname
+        dest = sub_dir / fname
+
         if action == "remove" or ed not in targets:
-            if dest.exists() and (action == "remove" or fname in managed):
+            if dest.exists() and (action == "remove" or fname in managed or rel_key in managed):
                 try:
                     dest.unlink()
                     removed += 1
                     if log_cb:
-                        log_cb(f"  [-] Mod quitado: {fname}")
+                        log_cb(f"  [-] Quitado: {rel_key}")
                 except OSError:
                     pass
             continue
-        new_managed.append(fname)
+
+        # Remove older replaced versions before downloading only the new jar
+        for pat in entry.get("replaces") or []:
+            pat_s = str(pat).strip()
+            if not pat_s:
+                continue
+            for existing_f in list(sub_dir.iterdir()):
+                if existing_f.is_file() and existing_f.name != fname and fnmatch.fnmatch(existing_f.name.lower(), pat_s.lower()):
+                    try:
+                        existing_f.unlink()
+                        removed += 1
+                        if log_cb:
+                            log_cb(f"  [-] Versión anterior reemplazada: {existing_f.name}")
+                    except OSError:
+                        pass
+
+        new_managed.append(rel_key)
         exp_sha = str(entry.get("sha256", "")).strip().lower()
         if dest.exists() and (not exp_sha or sha256_file(dest).lower() == exp_sha):
             continue
         url = str(entry.get("url", "")).strip()
         if not url:
             continue
+        to_download.append((fname, url, dest, exp_sha))
+
+    added = 0
+    if to_download:
+        total_dl = len(to_download)
+        done_dl = 0
+        dl_lock = threading.Lock()
         if log_cb:
-            log_cb(f"  [+] Descargando mod extra: {fname}")
-        download_stream(url, dest, progress_cb=progress_cb, label=f"Mod {fname}", expected_sha256=exp_sha)
-        added += 1
-    state_path.write_text(json.dumps(sorted(set(new_managed)), indent=2), encoding="utf-8")
+            log_cb(f"Descargando solo {total_dl} archivo(s) nuevo(s)/actualizado(s)...")
+
+        def _fetch_one(item: tuple[str, str, Path, str]) -> str:
+            nonlocal done_dl
+            fn, u, d, sha = item
+            download_stream(u, d, progress_cb=None, label=fn, expected_sha256=sha, workers=2)
+            with dl_lock:
+                done_dl += 1
+                if progress_cb:
+                    progress_cb(done_dl / total_dl, f"Actualizando mods: {done_dl}/{total_dl} ({fn})")
+            return fn
+
+        with ThreadPoolExecutor(max_workers=min(4, total_dl)) as ex:
+            futs = [ex.submit(_fetch_one, it) for it in to_download]
+            for fut in as_completed(futs):
+                fn_ok = fut.result()
+                added += 1
+                if log_cb:
+                    log_cb(f"  [+] Actualizado: {fn_ok}")
+
+    tmp_st = state_path.with_suffix(".tmp")
+    tmp_st.write_text(json.dumps(sorted(set(new_managed)), indent=2), encoding="utf-8")
+    os.replace(tmp_st, state_path)
     return added, removed
 
 
@@ -517,10 +933,69 @@ def switch_to_lite_cleanup(instance_dir: Path, pack: dict[str, Any], log_cb: Cal
                 p.unlink(); removed += 1
     (instance_dir / "config" / "oculus.properties").unlink(missing_ok=True)
     sfv = instance_dir / "config" / "sprezfarview.json"
-    sfv.parent.mkdir(parents=True, exist_ok=True)
-    sfv.write_text(json.dumps({"enabled": True, "preset": "POTATO", "vanillaWorlds": True}, indent=2) + "\n", encoding="utf-8")
+    has_sfv_mod = mods_dir.exists() and any(mods_dir.glob("sprezfarview*.jar"))
+    if sfv.exists() or has_sfv_mod:
+        sfv.parent.mkdir(parents=True, exist_ok=True)
+        sfv.write_text(json.dumps({"enabled": True, "preset": "POTATO", "vanillaWorlds": True}, indent=2) + "\n", encoding="utf-8")
     (instance_dir / f".completo_installed_{pack['version']}").unlink(missing_ok=True)
+    meta = load_instance_meta(instance_dir)
+    meta["edition"] = "lite"
+    save_instance_meta(instance_dir, meta)
     log_cb(f"Cambiado a LITE al instante (-{removed} archivos visuales).")
+
+
+def seed_from_existing_minecraft(mc_ver: str, version_id: str, log_cb: Callable[[str], None]) -> None:
+    """Copy already-installed version/libraries/assets from %APPDATA%\\.minecraft (read-only)."""
+    src_mc = APPDATA / ".minecraft"
+    if not src_mc.exists():
+        return
+    src_ver_json = src_mc / "versions" / version_id / f"{version_id}.json"
+    if not src_ver_json.exists():
+        return
+    copied = 0
+    for vid in (mc_ver, version_id):
+        sv = src_mc / "versions" / vid
+        dv = MC_DIR / "versions" / vid
+        if sv.exists() and not dv.exists():
+            shutil.copytree(sv, dv, dirs_exist_ok=True)
+            copied += 1
+    slib = src_mc / "libraries"
+    dlib = MC_DIR / "libraries"
+    if slib.exists():
+        for f in slib.rglob("*"):
+            if f.is_file():
+                t = dlib / f.relative_to(slib)
+                if not t.exists():
+                    t.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(f, t)
+                    copied += 1
+    # Copy matching asset index + referenced objects if present
+    try:
+        vj = json.loads((src_mc / "versions" / mc_ver / f"{mc_ver}.json").read_text(encoding="utf-8"))
+        idx_id = str(vj.get("assetIndex", {}).get("id", ""))
+        if idx_id:
+            sidx = src_mc / "assets" / "indexes" / f"{idx_id}.json"
+            if sidx.exists():
+                didx = MC_DIR / "assets" / "indexes" / f"{idx_id}.json"
+                didx.parent.mkdir(parents=True, exist_ok=True)
+                if not didx.exists():
+                    shutil.copy2(sidx, didx)
+                data = json.loads(sidx.read_text(encoding="utf-8"))
+                sobj = src_mc / "assets" / "objects"
+                dobj = MC_DIR / "assets" / "objects"
+                for info in data.get("objects", {}).values():
+                    h = info.get("hash", "")
+                    if len(h) >= 2:
+                        sf = sobj / h[:2] / h
+                        df = dobj / h[:2] / h
+                        if sf.exists() and not df.exists():
+                            df.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(sf, df)
+                            copied += 1
+    except Exception:
+        pass
+    if copied:
+        log_cb(f"Runtime base reutilizado desde .minecraft (+{copied} elementos).")
 
 
 def ensure_loader_installed(
@@ -535,6 +1010,7 @@ def ensure_loader_installed(
     loader = pack["loader"].lower()
     loader_ver = pack["loader_version"]
     version_id = pack["version_id"]
+    seed_from_existing_minecraft(mc_ver, version_id, log_cb)
     if (MC_DIR / "versions" / version_id / f"{version_id}.json").exists():
         return version_id
     MC_DIR.mkdir(parents=True, exist_ok=True)
@@ -657,7 +1133,15 @@ def run_self_test() -> int:
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
-    # 5. Java & Tailscale
+    # 5. Java regex, requests, Range probe & Tailscale
+    assert _dir_matches_java_major("jre-17.0.21", 17)
+    assert not _dir_matches_java_major("jre-1.8.0_171", 17)
+    assert _dir_matches_java_major("jdk-21.0.2", 21)
+    assert not _dir_matches_java_major("jdk-210", 21)
+    addon_url = p0.get("completo_addon_url", "")
+    if addon_url:
+        _fu, _sz, _rng = _resolve_download_target(addon_url, timeout=15)
+        print(f"  [OK] Fast downloader probe: size={_sz/1048576:.1f} MB | range={_rng} | requests={requests.__version__}")
     j17 = find_java_major(17)
     ts_txt, _ = check_tailscale_status()
     print(f"  [OK] Java 17: {j17} | Red: {ts_txt} | RAM: {get_total_ram_gb()} GB | UUID3={offline_uuid('Linggango')}")
@@ -678,7 +1162,7 @@ def run_gui() -> None:
 
     cfg = load_config()
     total_ram = get_total_ram_gb()
-    max_ram_slider = max(6, min(14, total_ram - 2))
+    max_ram_slider = max(4, min(14, total_ram - 2))
 
     class LinggangoApp(ctk.CTk):
         def __init__(self) -> None:
@@ -741,18 +1225,23 @@ def run_gui() -> None:
             )
             self.pack_menu.place(x=18, y=12)
 
-            ts_txt, ts_col = check_tailscale_status()
             self.net_badge = ctk.CTkLabel(
                 self.hero,
-                text=f"●  {ts_txt}",
+                text="●  Verificando red...",
                 font=ctk.CTkFont(size=11, weight="bold"),
-                text_color=ts_col,
+                text_color="#94a3b8",
                 fg_color="#111827",
                 corner_radius=12,
                 padx=12,
                 pady=4,
             )
             self.net_badge.place(relx=1.0, x=-18, y=12, anchor="ne")
+
+            def _async_net_check() -> None:
+                ts_txt, ts_col = check_tailscale_status()
+                self.after(0, lambda: self.net_badge.configure(text=f"●  {ts_txt}", text_color=ts_col))
+
+            threading.Thread(target=_async_net_check, daemon=True).start()
 
             # Bottom-left overlay: Rounded Logo + Title + Pills
             logo_path = resource_path("assets/linggango_logo.png")
@@ -1276,14 +1765,21 @@ def run_gui() -> None:
                 if p["id"] == saved_id:
                     selected_name = p["name"]
                     break
-            lv = data.get("launcher_latest_version", LAUNCHER_VERSION)
-            if lv != LAUNCHER_VERSION:
-                self._log(f"Nueva versión disponible: v{lv} ({data.get('launcher_download_url','')})")
+            lv = str(data.get("launcher_latest_version", LAUNCHER_VERSION))
+            dl_update_url = str(data.get("launcher_download_url", "")).strip()
+            has_update = _parse_ver(lv) > _parse_ver(LAUNCHER_VERSION)
+            if has_update:
+                self._log(f"Nueva versión disponible: v{lv} ({dl_update_url})")
 
             def _apply() -> None:
                 self.pack_menu.configure(values=names)
                 self.pack_var.set(selected_name)
                 self._on_pack_changed(selected_name)
+                if has_update and dl_update_url:
+                    self.ver_lbl.configure(
+                        text=f"⬇ Actualizar v{lv}", text_color="#fbbf24", cursor="hand2"
+                    )
+                    self.ver_lbl.bind("<Button-1>", lambda _e, u=dl_update_url: webbrowser.open(u))
                 self._set_progress(1.0, "Listo para jugar.")
                 self._log(f"Catálogo listo ({len(names)} modpack(s)).")
             self.after(0, _apply)
@@ -1307,12 +1803,15 @@ def run_gui() -> None:
         def _run_sync_only(self, pack: dict[str, Any]) -> None:
             try:
                 inst = INSTANCES_DIR / pack["id"]
-                delta_url = self.packs_data.get("delta_manifest_url", "")
+                inst.mkdir(parents=True, exist_ok=True)
+                p_cnt = apply_patch_updates(pack, inst, self._set_progress, self._log)
+                delta_url = str(pack.get("delta_manifest_url") or self.packs_data.get("delta_manifest_url", "")).strip()
+                a = r = 0
                 if delta_url:
-                    self._set_progress(0.3, "Sincronizando mods extra...")
+                    self._set_progress(0.35, "Comprobando solo mods nuevos/actualizados...")
                     a, r = sync_delta_mods(delta_url, inst, self._current_edition(), self._set_progress, self._log)
-                    self._log(f"Sync OK: +{a} añadidos, -{r} quitados.")
-                    self._set_progress(1.0, f"Mods al día (+{a} / -{r}).")
+                self._log(f"Sync OK: {p_cnt} parche(s), +{a} añadidos/actualizados, -{r} quitados.")
+                self._set_progress(1.0, f"Al día ({p_cnt} parche(s), +{a} / -{r}).")
             except Exception as e:
                 self._log(f"ERROR sync: {e}")
                 self._set_progress(0, f"Error: {e}")
@@ -1382,26 +1881,34 @@ def run_gui() -> None:
                 java_gui = ensure_java(int(pack["java_major"]), self._set_progress)
                 self._log(f"Java listo: {java_gui}")
 
-                # 2. Base LITE pack
-                base_marker = inst / f".base_installed_{pack['version']}"
-                if not base_marker.exists():
+                # 2. Base LITE pack (auto-adopts pre-seeded instances so mods are never re-downloaded)
+                base_ver = str(pack.get("base_version") or pack["version"])
+                if not is_base_installed(inst, pack):
                     base_zip = downloads / f"{pack['id']}-base.zip"
-                    self._log("Descargando paquete base LITE (solo la primera vez)...")
+                    self._log("Descargando paquete base LITE (solo la primera vez, 4 conexiones)...")
                     download_stream(
                         pack["base_zip_url"], base_zip, self._set_progress,
                         label="Base LITE", expected_sha256=pack.get("base_zip_sha256", "")
                     )
                     extract_zip_smart(base_zip, inst, self._set_progress, label="Extrayendo base")
                     base_zip.unlink(missing_ok=True)
-                    base_marker.write_text(time.strftime("%Y-%m-%dT%H:%M:%S"), encoding="utf-8")
+                    (inst / f".base_installed_{base_ver}").write_text(time.strftime("%Y-%m-%dT%H:%M:%S"), encoding="utf-8")
+                    meta = load_instance_meta(inst)
+                    meta.update({"pack_id": pack["id"], "base_version": base_ver, "installed_version": pack["version"]})
+                    meta.setdefault("applied_patches", [])
+                    save_instance_meta(inst, meta)
                     self._log("Base LITE instalada correctamente.")
+                else:
+                    self._log("Base del modpack ya instalada; omitiendo descarga completa.")
 
                 # 3. Edition addon / toggle
-                comp_marker = inst / f".completo_installed_{pack['version']}"
+                comp_marker = inst / f".completo_installed_{base_ver}"
+                legacy_comp_marker = inst / f".completo_installed_{pack['version']}"
+                has_comp = comp_marker.exists() or legacy_comp_marker.exists()
                 if edition == "completo":
-                    if not comp_marker.exists() and pack.get("completo_addon_url"):
+                    if not has_comp and pack.get("completo_addon_url"):
                         addon_zip = downloads / f"{pack['id']}-completo-addon.zip"
-                        self._log("Descargando complemento COMPLETO (~52 MB)...")
+                        self._log("Descargando complemento COMPLETO (~52 MB, 4 conexiones)...")
                         download_stream(
                             pack["completo_addon_url"], addon_zip, self._set_progress,
                             label="Addon COMPLETO", expected_sha256=pack.get("completo_addon_sha256", "")
@@ -1409,14 +1916,18 @@ def run_gui() -> None:
                         extract_zip_smart(addon_zip, inst, self._set_progress, label="Aplicando COMPLETO")
                         addon_zip.unlink(missing_ok=True)
                         comp_marker.write_text(time.strftime("%Y-%m-%dT%H:%M:%S"), encoding="utf-8")
+                        meta = load_instance_meta(inst)
+                        meta["edition"] = "completo"
+                        save_instance_meta(inst, meta)
                         self._log("Edición COMPLETO lista.")
-                elif comp_marker.exists():
+                elif has_comp:
                     switch_to_lite_cleanup(inst, pack, self._log)
 
-                # 4. Delta mods sync
-                delta_url = self.packs_data.get("delta_manifest_url", "")
+                # 4. Incremental patch updates & parallel delta mods sync
+                apply_patch_updates(pack, inst, self._set_progress, self._log)
+                delta_url = str(pack.get("delta_manifest_url") or self.packs_data.get("delta_manifest_url", "")).strip()
                 if delta_url:
-                    self._set_progress(0.80, "Comprobando mods extra...")
+                    self._set_progress(0.80, "Comprobando mods nuevos/actualizados...")
                     a, r = sync_delta_mods(delta_url, inst, edition, self._set_progress, self._log)
                     if a or r:
                         self._log(f"Mods extra sincronizados: +{a}, -{r}")
@@ -1426,11 +1937,11 @@ def run_gui() -> None:
                 sync_optional_server_entry(inst, srv_info.get("name", pack["name"]), srv_info.get("ip", ""))
                 set_auto_multiplayer_layout(inst, bool(self.mp_var.get()))
 
-                # 6. Install MC + loader
+                # 6. Install MC + loader (reuses %APPDATA%\.minecraft if present)
                 self._set_progress(0.85, f"Preparando {pack['loader']} {pack['loader_version']}...")
                 version_id = ensure_loader_installed(pack, java_gui, self._set_progress, self._log)
 
-                # 7. Launch game
+                # 7. Launch game with crash log capture
                 xms = max(2, min(4, ram_gb // 2))
                 jvm_args = [
                     f"-Xmx{ram_gb}G", f"-Xms{xms}G",
@@ -1450,11 +1961,32 @@ def run_gui() -> None:
                     "launcherVersion": LAUNCHER_VERSION,
                 }
                 cmd = mll.command.get_minecraft_command(version_id, str(MC_DIR), options)
+                log_file = inst / "logs" / "launcher_launch.log"
+                log_file.parent.mkdir(parents=True, exist_ok=True)
                 self._log(f"Iniciando {pack['name']} ({edition.upper()}, {ram_gb} GB) como '{auth_opts['username']}'...")
                 self._set_progress(1.0, "¡Abriendo Minecraft!")
-                subprocess.Popen(cmd, cwd=str(inst), creationflags=(0x00000008 if os.name == "nt" else 0))
-                time.sleep(2.0)
-                self._set_progress(1.0, "Juego iniciado. ¡A disfrutar!")
+                lf = open(log_file, "w", encoding="utf-8", errors="replace")
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=str(inst),
+                    stdout=lf,
+                    stderr=subprocess.STDOUT,
+                    creationflags=(0x00000008 if os.name == "nt" else 0),
+                )
+                time.sleep(2.5)
+                rc = proc.poll()
+                if rc is not None and rc != 0:
+                    lf.close()
+                    tail = ""
+                    try:
+                        tail = "\n".join(log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-8:])
+                    except Exception:
+                        pass
+                    self._log(f"ERROR: Minecraft se cerró al iniciar (código {rc}).\n{tail}")
+                    self._set_progress(0, f"Minecraft se cerró (código {rc}). Abre 📋 Log.")
+                else:
+                    lf.close()
+                    self._set_progress(1.0, "Juego iniciado. ¡A disfrutar!")
             except Exception as e:
                 self._log(f"ERROR: {e}")
                 self._set_progress(0, f"Error: {e}")

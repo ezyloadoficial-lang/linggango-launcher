@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "launcher_latest_version": "1.2.0",
+  "launcher_latest_version": "1.2.1",
   "launcher_download_url": "https://github.com/ezyloadoficial-lang/linggango-launcher/releases/download/launcher-v1.1/Linggango.exe",
   "delta_manifest_url": "https://raw.githubusercontent.com/ezyloadoficial-lang/linggango-launcher/main/launcher/delta_mods.json",
   "packs": [

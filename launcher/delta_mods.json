@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "mods": [
     {
       "filename": "SubtleEffects-forge-1.20.1-1.15.1-hotfix.1.jar",
@@ -8,6 +8,18 @@
         "completo",
         "lite"
       ],
+      "managed": true
+    },
+    {
+      "filename": "Linggango_Espanol_UI.zip",
+      "path": "resourcepacks",
+      "action": "add",
+      "targets": [
+        "completo",
+        "lite"
+      ],
+      "url": "https://github.com/ezyloadoficial-lang/linggango-launcher/releases/download/mods-extra/Linggango_Espanol_UI.zip",
+      "sha256": "9436c8cd9cea60b7cf98cf89820568f1fa37e5117a18db6ae043ae2839942a3a",
       "managed": true
     }
   ]

@@ -1,5 +1,5 @@
 """
-Linggango Launcher v1.1.1 — Open Source Multi-Modpack Launcher (Premium & No Premium)
+Linggango Launcher v1.1.2 — Open Source Multi-Modpack Launcher (Premium & No Premium)
 Powered by minecraft-launcher-lib + CustomTkinter + Pillow.
 Supports official Microsoft accounts AND offline/non-premium nicknames,
 isolated instances per modpack, LITE/COMPLETO switching, and live delta mod sync.
@@ -24,7 +24,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-LAUNCHER_VERSION = "1.1.1"
+LAUNCHER_VERSION = "1.1.2"
 DEFAULT_PACKS_URL = (
     "https://raw.githubusercontent.com/ezyloadoficial-lang/linggango-launcher/main/launcher/packs.json"
 )
@@ -124,6 +124,7 @@ def load_config() -> dict[str, Any]:
         "edition": "lite",
         "ram_gb": 6 if get_total_ram_gb() >= 12 else 4,
         "open_multiplayer": True,
+        "banner_idx": 0,
         "packs_url": DEFAULT_PACKS_URL,
     }
     if CONFIG_PATH.exists():
@@ -141,7 +142,9 @@ def load_config() -> dict[str, Any]:
 
 def save_config(cfg: dict[str, Any]) -> None:
     BASE_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp = CONFIG_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, CONFIG_PATH)
 
 
 def load_ms_account() -> Optional[dict[str, Any]]:
@@ -697,6 +700,8 @@ def run_gui() -> None:
             self.packs_by_name: dict[str, dict[str, Any]] = {}
             self.ms_account: Optional[dict[str, Any]] = load_ms_account()
             self.busy = False
+            self._ui_ready = False
+            self._save_after_id: Optional[str] = None
             self.log_history: list[str] = []
             self.log_win: Optional[ctk.CTkToplevel] = None
             self.log_box: Optional[ctk.CTkTextbox] = None
@@ -791,7 +796,12 @@ def run_gui() -> None:
                 )
                 b.pack(side="left", padx=4)
                 self._thumb_btns.append(b)
-            self._select_banner(0)
+            try:
+                init_banner = int(cfg.get("banner_idx", 0))
+            except (TypeError, ValueError):
+                init_banner = 0
+            init_banner = max(0, min(len(self.banner_paths) - 1, init_banner))
+            self._select_banner(init_banner)
 
             # ---------------- BOTTOM ACTION DOCK (packed FIRST so it is never clipped) ----------------
             dock = ctk.CTkFrame(self, fg_color="#111827", corner_radius=14, border_width=1, border_color="#1f2937")
@@ -885,6 +895,8 @@ def run_gui() -> None:
                 fg_color="#0f172a", border_color="#334155", font=ctk.CTkFont(size=13)
             )
             self.user_entry.insert(0, str(cfg.get("username", "Jugador")))
+            self.user_entry.bind("<KeyRelease>", lambda _e: self._schedule_persist())
+            self.user_entry.bind("<FocusOut>", lambda _e: self._persist_ui())
             self.user_entry.pack(fill="x", pady=(0, 6))
             ctk.CTkLabel(
                 self.offline_frame,
@@ -972,6 +984,7 @@ def run_gui() -> None:
                 opt_card,
                 text="Abrir directo en Lista de Servidores",
                 variable=self.mp_var,
+                command=self._persist_ui,
                 font=ctk.CTkFont(size=12),
                 checkbox_width=20,
                 checkbox_height=20,
@@ -987,6 +1000,9 @@ def run_gui() -> None:
                 justify="left",
             ).pack(anchor="w", padx=16, pady=(0, 10))
             self._update_ed_desc()
+
+            self._ui_ready = True
+            self.protocol("WM_DELETE_WINDOW", self._on_close)
 
             threading.Thread(target=self._load_catalog, daemon=True).start()
 
@@ -1008,6 +1024,7 @@ def run_gui() -> None:
                     ti = ctk.CTkImage(th_pil, size=(68, 40))
                     self._thumb_ctk_imgs.append(ti)
                     btn.configure(image=ti)
+            self._persist_ui()
 
         def _log(self, msg: str) -> None:
             line = f"[{time.strftime('%H:%M:%S')}] {msg}"
@@ -1088,6 +1105,7 @@ def run_gui() -> None:
                 self.ms_frame.pack(fill="both", expand=True)
             else:
                 self.offline_frame.pack(fill="both", expand=True)
+            self._persist_ui()
 
         def _logout_ms(self) -> None:
             clear_ms_account()
@@ -1174,6 +1192,7 @@ def run_gui() -> None:
         def _on_ram_changed(self, v: float) -> None:
             gb = int(round(v))
             self.ram_label.configure(text=f"RAM asignada: {gb} GB  (PC: {total_ram} GB)")
+            self._schedule_persist()
 
         def _on_edition_changed(self, _val: str) -> None:
             self._update_ed_desc()
@@ -1183,6 +1202,7 @@ def run_gui() -> None:
                 rec = min(max_ram_slider, max(4, int(rec)))
                 self.ram_slider.set(rec)
                 self._on_ram_changed(rec)
+            self._persist_ui()
 
         def _on_pack_changed(self, name: str) -> None:
             pack = self.packs_by_name.get(name)
@@ -1193,17 +1213,44 @@ def run_gui() -> None:
             self.hero_title.configure(text=short_title)
             loader_lbl = f"{pack['loader'].capitalize()} {pack['mc_version']}"
             self.hero_sub.configure(text=f"v{pack['version']}  ·  {loader_lbl}  ·  Instancia Aislada")
+            self._persist_ui()
+
+        def _schedule_persist(self, delay_ms: int = 250) -> None:
+            if not getattr(self, "_ui_ready", False):
+                return
+            if self._save_after_id is not None:
+                try:
+                    self.after_cancel(self._save_after_id)
+                except Exception:
+                    pass
+                self._save_after_id = None
+            self._save_after_id = self.after(delay_ms, self._persist_ui)
 
         def _persist_ui(self) -> None:
+            if not getattr(self, "_ui_ready", False):
+                return
+            if self._save_after_id is not None:
+                try:
+                    self.after_cancel(self._save_after_id)
+                except Exception:
+                    pass
+                self._save_after_id = None
             cfg["auth_mode"] = "microsoft" if self._is_ms_mode() else "offline"
-            cfg["username"] = self.user_entry.get().strip() or "Jugador"
+            typed_name = self.user_entry.get().strip()
+            if typed_name:
+                cfg["username"] = typed_name
             cfg["edition"] = self._current_edition()
             cfg["ram_gb"] = int(round(self.ram_slider.get()))
             cfg["open_multiplayer"] = bool(self.mp_var.get())
+            cfg["banner_idx"] = int(self.active_banner_idx)
             pack = self._current_pack()
             if pack:
                 cfg["selected_pack"] = pack["id"]
             save_config(cfg)
+
+        def _on_close(self) -> None:
+            self._persist_ui()
+            self.destroy()
 
         def _load_catalog(self) -> None:
             self._log("Obteniendo catálogo packs.json desde GitHub...")

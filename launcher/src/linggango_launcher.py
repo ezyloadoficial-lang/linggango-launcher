@@ -1,5 +1,5 @@
 """
-Linggango Launcher v1.2.1 — Open Source Multi-Modpack Launcher (Premium & No Premium)
+Linggango Launcher v1.3.0 — Open Source Multi-Modpack Launcher (Premium & No Premium)
 Powered by minecraft-launcher-lib + CustomTkinter + Pillow.
 Supports official Microsoft accounts AND offline/non-premium nicknames,
 isolated instances per modpack, LITE/COMPLETO switching, fast resumable downloads,
@@ -30,7 +30,7 @@ from typing import Any, Callable, Optional
 
 import requests
 
-LAUNCHER_VERSION = "1.2.1"
+LAUNCHER_VERSION = "1.3.0"
 DEFAULT_PACKS_URL = (
     "https://raw.githubusercontent.com/ezyloadoficial-lang/linggango-launcher/main/launcher/packs.json"
 )
@@ -983,6 +983,44 @@ def _is_loader_complete(version_id: str) -> bool:
     return True
 
 
+def ensure_default_spanish_lang(instance_dir: Path, log_cb: Callable[[str], None]) -> None:
+    """Set Minecraft default language to Spanish (es_es) once per instance."""
+    marker = instance_dir / ".lang_initialized"
+    if marker.exists():
+        return
+    opt_path = instance_dir / "options.txt"
+    try:
+        if not opt_path.exists():
+            opt_path.write_text("lang:es_es\n", encoding="utf-8")
+            log_cb("Idioma configurado en Español (es_es).")
+        else:
+            lines = opt_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            found = False
+            changed = False
+            new_lines = []
+            for ln in lines:
+                if ln.startswith("lang:"):
+                    found = True
+                    if ln.strip().lower() == "lang:en_us":
+                        new_lines.append("lang:es_es")
+                        changed = True
+                    else:
+                        new_lines.append(ln)
+                else:
+                    new_lines.append(ln)
+            if not found:
+                new_lines.append("lang:es_es")
+                changed = True
+            if changed:
+                tmp = opt_path.with_suffix(".tmp")
+                tmp.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+                os.replace(tmp, opt_path)
+                log_cb("Idioma actualizado a Español (es_es) por defecto.")
+        marker.write_text(time.strftime("%Y-%m-%dT%H:%M:%S"), encoding="utf-8")
+    except Exception as e:
+        log_cb(f"AVISO configurando idioma español: {e}")
+
+
 def seed_from_existing_minecraft(mc_ver: str, version_id: str, log_cb: Callable[[str], None]) -> None:
     """Copy already-installed version/libraries/assets from %APPDATA%\\.minecraft (read-only)."""
     src_mc = APPDATA / ".minecraft"
@@ -1232,6 +1270,8 @@ def run_gui() -> None:
             self.packs_by_name: dict[str, dict[str, Any]] = {}
             self.ms_account: Optional[dict[str, Any]] = load_ms_account()
             self.busy = False
+            self.game_running = False
+            self.game_proc: Optional[subprocess.Popen[Any]] = None
             self._ui_ready = False
             self._save_after_id: Optional[str] = None
             self.log_history: list[str] = []
@@ -1599,8 +1639,50 @@ def run_gui() -> None:
 
         def _set_busy(self, flag: bool) -> None:
             self.busy = flag
-            st = "disabled" if flag else "normal"
-            self.after(0, lambda: (self.play_btn.configure(state=st), self.sync_btn.configure(state=st)))
+            def _do() -> None:
+                if self.game_running:
+                    self.play_btn.configure(state="disabled", text="🎮   JUGANDO...", fg_color="#334155", hover_color="#334155")
+                    self.sync_btn.configure(state="disabled")
+                else:
+                    st = "disabled" if flag else "normal"
+                    self.play_btn.configure(state=st)
+                    self.sync_btn.configure(state=st)
+            self.after(0, _do)
+
+        def _set_game_running(self, running: bool) -> None:
+            self.game_running = running
+            if running:
+                self.busy = False
+                self.play_btn.configure(state="disabled", text="🎮   JUGANDO...", fg_color="#334155", hover_color="#334155")
+                self.sync_btn.configure(state="disabled")
+                try:
+                    self.iconify()
+                except Exception:
+                    pass
+            else:
+                self.busy = False
+                self.play_btn.configure(state="normal", text="▶   JUGAR", fg_color="#16a34a", hover_color="#15803d")
+                self.sync_btn.configure(state="normal")
+                try:
+                    self.deiconify()
+                    self.lift()
+                    self.focus_force()
+                except Exception:
+                    pass
+
+        def _on_game_exited(self, exit_code: int, log_file: Path) -> None:
+            self._set_game_running(False)
+            if exit_code == 0:
+                self._log("Minecraft se cerró correctamente.")
+                self._set_progress(1.0, "Juego cerrado. Listo para jugar.")
+            else:
+                tail = ""
+                try:
+                    tail = "\n".join(log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-8:])
+                except Exception:
+                    pass
+                self._log(f"Minecraft terminó con código {exit_code}.\n{tail}")
+                self._set_progress(0, f"Minecraft se cerró (código {exit_code}). Abre 📋 Log.")
 
         def _is_ms_mode(self) -> bool:
             return "Microsoft" in self.auth_var.get()
@@ -1839,7 +1921,7 @@ def run_gui() -> None:
             os.startfile(str(target))
 
         def _start_sync_only(self) -> None:
-            if self.busy:
+            if self.busy or self.game_running:
                 return
             pack = self._current_pack()
             if not pack:
@@ -1867,7 +1949,7 @@ def run_gui() -> None:
                 self._set_busy(False)
 
         def _start_play(self) -> None:
-            if self.busy:
+            if self.busy or self.game_running:
                 return
             pack = self._current_pack()
             if not pack:
@@ -1980,7 +2062,8 @@ def run_gui() -> None:
                     if a or r:
                         self._log(f"Mods extra sincronizados: +{a}, -{r}")
 
-                # 5. Optional servers.dat (only if packs.json specifies a real IP) + direct Multiplayer screen
+                # 5. Spanish default language, optional servers.dat + direct Multiplayer screen
+                ensure_default_spanish_lang(inst, self._log)
                 srv_info = pack.get("server", {})
                 sync_optional_server_entry(inst, srv_info.get("name", pack["name"]), srv_info.get("ip", ""))
                 set_auto_multiplayer_layout(inst, bool(self.mp_var.get()))
@@ -1989,7 +2072,7 @@ def run_gui() -> None:
                 self._set_progress(0.85, f"Preparando {pack['loader']} {pack['loader_version']}...")
                 version_id = ensure_loader_installed(pack, java_gui, self._set_progress, self._log)
 
-                # 7. Launch game with crash log capture
+                # 7. Launch game with crash log capture, lock Play button, minimize & restore on exit
                 xms = max(2, min(4, ram_gb // 2))
                 jvm_args = [
                     f"-Xmx{ram_gb}G", f"-Xms{xms}G",
@@ -2032,14 +2115,31 @@ def run_gui() -> None:
                         pass
                     self._log(f"ERROR: Minecraft se cerró al iniciar (código {rc}).\n{tail}")
                     self._set_progress(0, f"Minecraft se cerró (código {rc}). Abre 📋 Log.")
+                elif rc is None:
+                    self.game_proc = proc
+                    self.game_running = True
+                    self.after(0, lambda: self._set_game_running(True))
+                    self._set_progress(1.0, "Minecraft en ejecución...")
+
+                    def _watch_game() -> None:
+                        exit_code = proc.wait()
+                        try:
+                            lf.close()
+                        except Exception:
+                            pass
+                        self.game_proc = None
+                        self.after(0, lambda: self._on_game_exited(exit_code, log_file))
+
+                    threading.Thread(target=_watch_game, daemon=True).start()
                 else:
                     lf.close()
-                    self._set_progress(1.0, "Juego iniciado. ¡A disfrutar!")
+                    self._set_progress(1.0, "Juego cerrado. Listo para jugar.")
             except Exception as e:
                 self._log(f"ERROR: {e}")
                 self._set_progress(0, f"Error: {e}")
             finally:
-                self._set_busy(False)
+                if not self.game_running:
+                    self._set_busy(False)
 
     app = LinggangoApp()
     app.mainloop()
